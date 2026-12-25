@@ -385,7 +385,7 @@ private fun PatcherScreenContent(
         // The build as it stands until it is installed, then the app it became
         packageName = targetInstalledPackage,
         packageInfo = patcherViewModel.patchedPackageInfo.takeIf { installedPackageName == null },
-        version = patcherViewModel.version,
+        version = patcherViewModel.resolvedVersion,
         patchCount = patcherViewModel.patchCount,
         sources = patchSources
     )

@@ -64,9 +64,17 @@ class RemoteBuildRequestBuilder(
 
                 val bundleVersion = remoteSource.version?.takeIf { it.isNotBlank() }
                     ?: throw IllegalStateException("Patch source \"${remoteSource.displayTitle}\" has no downloaded version yet.")
-                val bundleUrl = validateHttpUrl(remoteSource.resolveDownloadUrl())
+                val (resolvedVersion, rawBundleUrl) = remoteSource.resolveDownloadInfo()
+                val bundleUrl = validateHttpUrl(rawBundleUrl)
                     ?: throw IllegalStateException("Patch source \"${remoteSource.displayTitle}\" has no valid public download URL.")
-                val bundleSha256 = remoteSource.installedBundleSha256()
+                // Only pin the locally-installed .mpp SHA-256 when the resolved download URL
+                // matches that exact installed version (avoids false SHA mismatch if upstream updated).
+                val effectiveBundleVersion = resolvedVersion?.takeIf { it.isNotBlank() } ?: bundleVersion
+                val bundleSha256 = if (resolvedVersion == null || resolvedVersion == bundleVersion) {
+                    remoteSource.installedBundleSha256()
+                } else {
+                    null
+                }
 
                 val bundleOptions = options[uid].orEmpty()
                 val remotePatches = patchNames
@@ -91,7 +99,7 @@ class RemoteBuildRequestBuilder(
 
                 bundles += RemoteBundle(
                     source = canonicalBundleSource(remoteSource),
-                    version = bundleVersion,
+                    version = effectiveBundleVersion,
                     url = bundleUrl,
                     sha256 = bundleSha256,
                     patches = remotePatches

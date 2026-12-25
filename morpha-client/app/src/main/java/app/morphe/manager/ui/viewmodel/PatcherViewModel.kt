@@ -189,6 +189,12 @@ class PatcherViewModel(
     val packageName = selectedApp.packageName
     val version = selectedApp.version
 
+    /** The actual built version once known (e.g. when morpha-server resolved a fallback version). */
+    val resolvedVersion: String?
+        get() = remoteBuildResult?.version?.takeIf { it.isNotBlank() }
+            ?: patchedPackageInfo?.versionName?.takeIf { it.isNotBlank() }
+            ?: version
+
     // Read once at most, by the preflight check that comes first while a temporary input still
     // exists, as it is gone by the time the finished run asks again
     private val apkFormFactor = viewModelScope.async(start = CoroutineStart.LAZY) {
@@ -439,7 +445,7 @@ class PatcherViewModel(
         return PatcherErrorInfo(
             appName = label ?: packageName,
             packageName = packageName,
-            appVersion = version ?: UNSPECIFIED_VERSION,
+            appVersion = resolvedVersion ?: UNSPECIFIED_VERSION,
             patchCount = patchCount,
             failedPatch = patchRun.failedPatch,
             bundles = bundles,

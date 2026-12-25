@@ -1608,7 +1608,7 @@ Details: %2$s"</string>
     <string name="settings_section_appearance_summary">How Morphe looks</string>
     <string name="settings_section_patch_options_summary">What simple mode patches apps with</string>
     <string name="settings_section_general">General</string>
-    <string name="settings_section_patcher_summary">How apps are patched on this device</string>
+    <string name="settings_section_patcher_summary">Background execution and external triggers</string>
     <string name="settings_section_help_info">Help &amp; info</string>
     <string name="settings_section_about_summary">More about Morphe and getting help</string>
     <string name="settings_section_local_files">Files</string>

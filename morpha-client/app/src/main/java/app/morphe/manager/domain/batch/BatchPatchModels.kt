@@ -282,7 +282,7 @@ data class BatchPatchItem(
 
     /** Warnings of the run that patched this app, none for one that failed or has not run. */
     val warnings get() = report?.warnings?.takeIf { state == BatchItemState.SUCCEEDED }.orEmpty()
-    val version get() = source?.version
+    val version get() = patchedBuild?.exportData?.appVersion?.takeIf { it.isNotBlank() } ?: source?.version
 
     /**
      * The sources [selection] takes patches from. [bundles] also lists those the user took nothing

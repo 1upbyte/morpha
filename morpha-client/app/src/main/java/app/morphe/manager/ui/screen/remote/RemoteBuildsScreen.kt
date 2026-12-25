@@ -34,6 +34,7 @@ fun RemoteBuildsScreen(
     installViewModel: InstallViewModel = koinViewModel()
 ) {
     val jobs by viewModel.jobs.collectAsStateWithLifecycle()
+    val signingCompatByJobId by viewModel.signingCompatByJobId.collectAsStateWithLifecycle()
     val isServerConfigured by viewModel.isServerConfiguredFlow.collectAsStateWithLifecycle()
     val installState = installViewModel.installState
     val installStateAtOpen = remember { installState }
@@ -296,8 +297,9 @@ fun RemoteBuildsScreen(
                         key(job.jobId) {
                             RemoteBuildJobCard(
                                 job = job,
+                                displayVersion = viewModel.displayVersion(job),
                                 appliedPatches = viewModel.decodeAppliedPatches(job),
-                                signingCompat = if (job.isSucceeded) viewModel.signingCompatibility(job) else null,
+                                signingCompat = signingCompatByJobId[job.jobId],
                                 busy = viewModel.busyJobId == job.jobId,
                                 canRetry = viewModel.canRetry(job),
                                 onReconnect = { onReconnect(viewModel.buildReconnectParams(job)) },
@@ -317,6 +319,7 @@ fun RemoteBuildsScreen(
 @Composable
 private fun RemoteBuildJobCard(
     job: RemoteBuildJob,
+    displayVersion: String,
     appliedPatches: List<String>,
     signingCompat: SigningCompatibility?,
     busy: Boolean,
@@ -341,7 +344,7 @@ private fun RemoteBuildJobCard(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "${job.packageName} ${job.version}",
+                        text = "${job.packageName} $displayVersion",
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1,

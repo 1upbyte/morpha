@@ -118,23 +118,26 @@ sealed class RemotePatchBundle(
         }
 
     /**
-     * Resolves the direct public download URL for the currently installed release of this remote
-     * patch bundle, preferring the recorded URL from its download and falling back to metadata.
+     * Resolves the release version and direct public download URL for the currently installed
+     * release of this remote patch bundle, preferring the recorded URL from its download and
+     * falling back to metadata.
      */
-    suspend fun resolveDownloadUrl(): String = withContext(Dispatchers.IO) {
+    suspend fun resolveDownloadInfo(): Pair<String?, String> = withContext(Dispatchers.IO) {
         val installedVersion = installedVersionSignatureInternal?.takeIf { it.isNotBlank() }
         if (downloadUrlFile.isFile) {
             val lines = runCatching { downloadUrlFile.readLines() }.getOrNull()
             val savedVersion = lines?.getOrNull(0)?.trim()
             val savedUrl = lines?.getOrNull(1)?.trim()
             if (!savedUrl.isNullOrBlank() && (installedVersion == null || savedVersion == installedVersion)) {
-                return@withContext savedUrl
+                return@withContext savedVersion to savedUrl
             }
         }
         val info = fetchLatestReleaseInfo()
         runCatching { downloadUrlFile.writeText("${info.version}\n${info.downloadUrl}") }
-        info.downloadUrl
+        info.version to info.downloadUrl
     }
+
+    suspend fun resolveDownloadUrl(): String = resolveDownloadInfo().second
 
     /** Returns the SHA-256 hex digest of the installed local .mpp file, or null if absent. */
     fun installedBundleSha256(): String? =

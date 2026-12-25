@@ -96,8 +96,12 @@ class RemoteAutoUpdateCoordinator(
                 .filter { !it.target.isExperimental }
                 .mapNotNull { it.target.version }
                 .filter { ver ->
-                    ver != chosenVersion &&
-                        (installed.version.isBlank() || compareVersions(ver, installed.version) >= 0)
+                    if (ver == chosenVersion) return@filter false
+                    if (installed.version.isBlank()) return@filter true
+                    val cmp = compareVersions(ver, installed.version)
+                    // When updating for a newer app version without patch changes, never fall back
+                    // to the already-installed version (which would loop re-delivering the same build).
+                    if (hasNewerAppVersion && !hasPatchUpdate) cmp > 0 else cmp >= 0
                 }
                 .distinct()
                 .toList()

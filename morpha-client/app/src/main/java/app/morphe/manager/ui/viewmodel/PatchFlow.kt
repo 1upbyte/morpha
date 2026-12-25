@@ -991,6 +991,12 @@ class PatchFlow(
      * follows its patch mode, while anywhere else the build is a standard one.
      */
     private suspend fun startPatchingInPatchMode(selectedApp: SelectedApp, allowIncompatible: Boolean) {
+        // Remote builds produce signed standalone APKs on morpha-server and do not support root mount.
+        if (selectedApp is SelectedApp.Remote) {
+            usingMountInstall = false
+            startPatchingWithApp(selectedApp, allowIncompatible)
+            return
+        }
         if (installerManager.promptsBeforePatching()) {
             holdFor(HomeDialog.PrePatchInstaller, selectedApp, allowIncompatible)
             return

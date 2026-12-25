@@ -430,18 +430,10 @@ class BatchPlanResolver(
     )
 
     /**
-     * Whether [target] is patched for a root mount when the user picked nothing else. An install
-     * already on the device keeps the way it was made, so a mounted app is mounted again and a
-     * renamed GmsCore build stays one. Only an app with no tracked install follows the root mount
-     * default, as a single-app run on a rooted device does.
+     * Morpha runs all builds remotely on morpha-server as signed standalone APKs, so batch items
+     * always resolve patches for standard installation rather than root mount.
      */
-    private suspend fun mountsByDefault(target: BatchTarget): Boolean {
-        if (!rootInstaller.isDeviceRooted()) return false
-        val defaultMounts = installerManager.mountsByDefault()
-        val installs = installedAppRepository.getAll().first().replacedBy(target.id)
-        if (installs.isEmpty()) return defaultMounts
-        return installs.any { it.reinstallsByMount(defaultMounts) }
-    }
+    private suspend fun mountsByDefault(target: BatchTarget): Boolean = false
 
     /**
      * What an app is patched with, see [resolveSelection].

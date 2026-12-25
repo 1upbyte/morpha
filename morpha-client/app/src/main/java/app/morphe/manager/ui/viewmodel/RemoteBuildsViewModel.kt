@@ -20,8 +20,10 @@ import app.morphe.manager.ui.model.patchDeclaresPackageName
 import app.morphe.manager.ui.model.producesClone
 import app.morphe.manager.util.PM
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
@@ -39,8 +41,21 @@ class RemoteBuildsViewModel(
     private val pm: PM
 ) : ViewModel() {
 
+    private val signingRefreshTrigger = MutableStateFlow(0L)
+
     val jobs: StateFlow<List<RemoteBuildJob>> = remoteBuildRepository.observeJobs()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    /** Cached off-main-thread signing compatibility per succeeded job ID. */
+    val signingCompatByJobId: StateFlow<Map<String, SigningCompatibility>> =
+        combine(jobs, signingRefreshTrigger) { list, _ -> list }
+            .map { list ->
+                withContext(Dispatchers.IO) {
+                    list.filter { it.isSucceeded }
+                        .associate { it.jobId to signingCompatibility(it) }
+                }
+            }
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyMap())
 
     val isServerConfiguredFlow: StateFlow<Boolean> = credentialsStore.endpointFlow
         .map { it.isConfigured }
@@ -106,9 +121,17 @@ class RemoteBuildsViewModel(
     fun decodeAppliedPatches(job: RemoteBuildJob): List<String> =
         remoteBuildRepository.decodeAppliedPatches(job)
 
+    fun displayVersion(job: RemoteBuildJob): String =
+        decodeResult(job)?.version?.takeIf { it.isNotBlank() } ?: job.version
+
     fun signingCompatibility(job: RemoteBuildJob): SigningCompatibility {
         val cert = job.signingCertSha256 ?: return SigningCompatibility.NotInstalled
-        val targetPkg = decodeResult(job)?.packageName ?: job.targetPackageName ?: job.packageName
+        val localPkg = job.localApkPath
+            ?.takeIf { it.isNotBlank() }
+            ?.let(::File)
+            ?.takeIf { it.isFile }
+            ?.let { pm.getPackageInfo(it)?.packageName }
+        val targetPkg = localPkg ?: decodeResult(job)?.packageName ?: job.targetPackageName ?: job.packageName
         return signingChecker.checkInstalledCompatibility(targetPkg, cert)
     }
 
@@ -192,6 +215,7 @@ class RemoteBuildsViewModel(
                 busyJobId = null
                 actionError = null
                 actionNotice = "Installed ${state.packageName}"
+                signingRefreshTrigger.value++
             }
             is InstallViewModel.InstallState.Error -> {
                 busyJobId = null

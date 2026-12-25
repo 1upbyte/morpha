@@ -244,6 +244,7 @@ class PatcherWorker(
             var job = initialJob
             var logOffset = 0L
             var lastStage = ""
+            val totalRequestedPatches = args.selectedPatches.values.sumOf { it.size }
             var reportedCompletedPatches = 0
 
             suspend fun drainRemoteLogs(jobId: String) {
@@ -253,8 +254,20 @@ class PatcherWorker(
                         logOffset = chunk.nextOffset
                         chunk.text.lineSequence().forEach { line ->
                             if (line.isNotEmpty()) {
-                                args.logger.info("[server] $line")
-                                if (line.startsWith("INFO: ") && line.endsWith(" succeeded")) {
+                                val trimmed = line.trimStart()
+                                when {
+                                    trimmed.startsWith("ERROR:") || trimmed.startsWith("SEVERE:") ->
+                                        args.logger.error("[server] $line")
+                                    trimmed.startsWith("WARN:") || trimmed.startsWith("WARNING:") ->
+                                        args.logger.warn("[server] $line")
+                                    trimmed.startsWith("DEBUG:") ->
+                                        args.logger.trace("[server] $line")
+                                    else ->
+                                        args.logger.info("[server] $line")
+                                }
+                                val isPatchDone = trimmed.startsWith("INFO: Applied:") ||
+                                    (trimmed.startsWith("INFO: ") && trimmed.endsWith(" succeeded"))
+                                if (isPatchDone && reportedCompletedPatches < totalRequestedPatches) {
                                     reportedCompletedPatches++
                                     args.onPatchCompleted()
                                 }
@@ -350,7 +363,9 @@ class PatcherWorker(
                 "Remote build succeeded: ${result.packageName} ${result.version}, " +
                         "${result.appliedPatches.size} applied patches, sha256=${result.sha256.take(12)}..."
             )
-            repeat((result.appliedPatches.size - reportedCompletedPatches).coerceAtLeast(0)) {
+            val targetCompleted = result.appliedPatches.size.coerceAtMost(totalRequestedPatches)
+            repeat((targetCompleted - reportedCompletedPatches).coerceAtLeast(0)) {
+                reportedCompletedPatches++
                 args.onPatchCompleted()
             }
 
