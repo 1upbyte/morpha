@@ -43,8 +43,11 @@ func mainRun(args []string) error {
 		command = args[0]
 		args = args[1:]
 	}
-	if command != "serve" && command != "check" && command != "token" {
-		return errors.New("usage: morpha-server [-config FILE] [serve | check | token add NAME [--stdin] | token revoke NAME | token list]")
+	if command != "serve" && command != "check" && command != "token" && command != "gplay-auth" {
+		return errors.New("usage: morpha-server [-config FILE] [serve | check | token add NAME [--stdin] | token revoke NAME | token list | gplay-auth EMAIL [OAUTH_TOKEN | --stdin]]")
+	}
+	if command == "gplay-auth" {
+		return gplayAuthCommand(c, args)
 	}
 	s, err := openStore(c.DataDir)
 	if err != nil {
@@ -188,4 +191,37 @@ func tokenCommand(s *Store, c Config, args []string) error {
 	default:
 		return errors.New("unknown token command")
 	}
+}
+
+func gplayAuthCommand(c Config, args []string) error {
+	if len(args) != 2 {
+		return errors.New("usage: gplay-auth EMAIL [OAUTH_TOKEN | --stdin]")
+	}
+	email := strings.TrimSpace(args[0])
+	if email == "" {
+		return errors.New("email is required")
+	}
+	oauthToken := args[1]
+	if oauthToken == "--stdin" {
+		b, err := io.ReadAll(io.LimitReader(os.Stdin, 4096))
+		if err != nil {
+			return err
+		}
+		oauthToken = strings.TrimSpace(string(b))
+	}
+	if oauthToken == "" {
+		return errors.New("oauth_token is required")
+	}
+	client, err := newDownloadClient(c.ProxyURL)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	aas, err := exchangeGPlayOAuthToken(ctx, client, c.GPlayURL, email, oauthToken, c.GPlaySDKVersion)
+	if err != nil {
+		return err
+	}
+	fmt.Println(aas)
+	return nil
 }

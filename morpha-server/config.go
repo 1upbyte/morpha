@@ -19,6 +19,12 @@ type Config struct {
 	DataDir            string              `json:"data_dir"`
 	ProxyURL           string              `json:"proxy_url"`
 	APKPureURL         string              `json:"apkpure_url"`
+	GPlayURL           string              `json:"gplay_url"`
+	GPlayEmail         string              `json:"gplay_email"`
+	GPlayAASToken      string              `json:"gplay_aas_token"`
+	GPlayAuthToken     string              `json:"gplay_auth_token"`
+	GPlayLocale        string              `json:"gplay_locale"`
+	GPlaySDKVersion    int                 `json:"gplay_sdk_version"`
 	TrustedSignatures  map[string][]string `json:"trusted_signatures"`
 	MaxParallelBuilds  int                 `json:"max_parallel_builds"`
 	BuildMemoryMB      int               `json:"build_memory_mb"`
@@ -45,7 +51,9 @@ type Config struct {
 
 func defaults() Config {
 	return Config{
-		Listen: ":8080", DataDir: "/data", APKPureURL: defaultAPKPureURL, MaxParallelBuilds: 2,
+		Listen: ":8080", DataDir: "/data", APKPureURL: defaultAPKPureURL,
+		GPlayURL: defaultGPlayURL, GPlayLocale: defaultGPlayLocale, GPlaySDKVersion: defaultGPlaySDKVersion,
+		MaxParallelBuilds: 2,
 		BuildMemoryMB: 4096, BuildCPUs: 2, BuildTimeoutSecs: 1800,
 		KeepVersions: 2, ExpiryDays: 30, CleanupIntervalSec: 3600, MaxLogBytes: 2 << 20,
 		Tokens: map[string]string{}, NSJail: "/usr/local/bin/nsjail",

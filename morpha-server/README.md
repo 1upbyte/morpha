@@ -48,7 +48,12 @@ Pass `-config FILE` or `MORPHA_CONFIG`. Any JSON key can be overridden via
 | `listen` | `:8080` | Plain HTTP bind address |
 | `data_dir` | `/data` | SQLite DB, cache, logs, and outputs |
 | `proxy_url` | empty | Outbound HTTP(S) or SOCKS5 proxy |
-| `apkpure_url` | `https://api.pureapk.com/m/v3/cms/app_version` | APKPure version lookup endpoint used when `apk` is omitted |
+| `apkpure_url` | `https://api.pureapk.com/m/v3/cms/app_version` | APKPure version lookup endpoint used as fallback (or default when Google Play is unconfigured) |
+| `gplay_email` | empty | Optional Google Play account email (paired with `gplay_aas_token`) |
+| `gplay_aas_token` | empty | Optional reusable Google Play AAS token (`aas_et/...`; set via `MORPHA_GPLAY_AAS_TOKEN`) |
+| `gplay_auth_token` | empty | Optional direct Google Play auth token (`ya29....`; skips AAS exchange) |
+| `gplay_locale` | `en_US` | Locale sent to Google Play FDFE |
+| `gplay_sdk_version` | `37` | Android SDK version advertised to Google Play |
 | `trusted_signatures` | `{}` | Optional map of `package_name -> [sha256...]` trusted upstream APK signer certs |
 | `max_parallel_builds` | `2` | Concurrent jobs (including downloads) |
 | `build_memory_mb` | `4096` | Per-process address-space limit in worker (JVM heap is half) |
@@ -125,12 +130,20 @@ Example `POST /v1/builds`:
 }
 ```
 
-- **Inputs:** When `apk` is omitted, the server resolves the requested
-  `package_name` + `version` (preferring `version_code` and matching
-  `architectures`) from APKPure automatically and verifies the stock APK's
-  signing certificate via `apksigner` against `trusted_signatures`,
-  `expected_signatures` from the patch bundle, or SQLite TOFU pinning. An
-  explicit `apk.url` (direct file URL) is still supported as an override.
+- **Inputs:** When `apk` is omitted, the server tries **Google Play** first
+  (if `gplay_email` + `gplay_aas_token` or `gplay_auth_token` is configured)
+  and automatically falls back to **APKPure** if Google Play is unconfigured or
+  does not serve the requested version. Downloaded APKs/XAPKs are verified for
+  requested `architectures` and checked cryptographically via `apksigner`
+  against `trusted_signatures`, `expected_signatures` from the patch bundle, or
+  SQLite TOFU pinning. An explicit `apk.url` (direct file URL) is still
+  supported as an override. To obtain a one-time reusable `gplay_aas_token`
+  from a browser `oauth_token` cookie (`oauth2_4/...`), run:
+
+  ```sh
+  docker compose run --rm --no-deps -T server -config /config/config.json gplay-auth you@example.com --stdin <<< "$OAUTH_TOKEN"
+  ```
+
   Optional `sha256` on `apk` or bundle entries pins content; without it,
   versioned URLs are cached as immutable. Computed digests are always returned
   in the result.

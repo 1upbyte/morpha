@@ -4,6 +4,9 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1060,5 +1063,219 @@ Source Stamp Signer: certificate SHA-256 digest: 3257d599a49d2c961a471ca9843f59d
 	common := intersectCerts(certs, []string{certs[1]})
 	if len(common) != 1 || common[0] != certs[1] {
 		t.Fatalf("expected rotated base + legacy split intersection to keep legacy cert, got %v", common)
+	}
+}
+
+func makeGPlayCheckinResp(androidID uint64, consistency string) []byte {
+	var b []byte
+	b = binary.AppendUvarint(b, (7<<3)|1)
+	b = binary.LittleEndian.AppendUint64(b, androidID)
+	b = appendProtoString(b, 12, consistency)
+	return b
+}
+
+func makeGPlayDetailsResp(pkg, version string, vc int64) []byte {
+	var appDet []byte
+	appDet = appendProtoVarint(appDet, 3, uint64(vc))
+	appDet = appendProtoString(appDet, 4, version)
+	appDet = appendProtoString(appDet, 14, pkg)
+	docDet := appendProtoBytes(nil, 1, appDet)
+	item := appendProtoBytes(nil, 13, docDet)
+	detResp := appendProtoBytes(nil, 4, item)
+	payload := appendProtoBytes(nil, 2, detResp)
+	return appendProtoBytes(nil, 1, payload)
+}
+
+func makeGPlayBuyResp(dtok string) []byte {
+	buy := appendProtoString(nil, 55, dtok)
+	payload := appendProtoBytes(nil, 4, buy)
+	return appendProtoBytes(nil, 1, payload)
+}
+
+func makeGPlayDeliveryResp(baseURL string, baseBytes []byte, splitName, splitURL string, splitBytes []byte) []byte {
+	baseSum := sha256.Sum256(baseBytes)
+	var data []byte
+	data = appendProtoString(data, 3, baseURL)
+	data = appendProtoString(data, 19, base64.RawURLEncoding.EncodeToString(baseSum[:]))
+	var ck []byte
+	ck = appendProtoString(ck, 1, "MarketDA")
+	ck = appendProtoString(ck, 2, "cookie-val")
+	data = appendProtoBytes(data, 5, ck)
+	if splitURL != "" {
+		spSum := sha256.Sum256(splitBytes)
+		var sp []byte
+		sp = appendProtoString(sp, 1, splitName)
+		sp = appendProtoString(sp, 5, splitURL)
+		sp = appendProtoString(sp, 9, base64.RawURLEncoding.EncodeToString(spSum[:]))
+		data = appendProtoBytes(data, 15, sp)
+	}
+	deliv := appendProtoBytes(nil, 2, data)
+	payload := appendProtoBytes(nil, 21, deliv)
+	return appendProtoBytes(nil, 1, payload)
+}
+
+func TestHybridGPlayPrimaryAndAPKPureFallback(t *testing.T) {
+	baseAPK := makeZipBytes(t, map[string][]byte{"AndroidManifest.xml": []byte("base")})
+	arm64Split := makeZipBytes(t, map[string][]byte{"lib/arm64-v8a/libapp.so": []byte("64")})
+	apkpureFallbackAPK := makeZipBytes(t, map[string][]byte{"lib/arm64-v8a/libfallback.so": []byte("64")})
+	goodCert := strings.Repeat("b", 64)
+	badCert := strings.Repeat("c", 64)
+
+	var gotCookie atomic.Bool
+	var acceptedTos atomic.Bool
+	var gplayVersion atomic.Value
+	gplayVersion.Store("11.3.0")
+
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		respBytes := func(code int, body []byte) *http.Response {
+			return &http.Response{StatusCode: code, Header: make(http.Header), Body: io.NopCloser(bytes.NewReader(body)), Request: r}
+		}
+		switch r.URL.Host {
+		case "gplay.example":
+			switch r.URL.Path {
+			case "/checkin":
+				return respBytes(200, makeGPlayCheckinResp(0x123456789abcdef0, "checkin-tok")), nil
+			case "/auth":
+				b, _ := io.ReadAll(r.Body)
+				if strings.Contains(string(b), "oauth2_4") {
+					return respBytes(200, []byte("Token=aas_et/reusable-token\n")), nil
+				}
+				return respBytes(200, []byte("Auth=ya29.session-token\n")), nil
+			case "/fdfe/uploadDeviceConfig":
+				u := appendProtoString(nil, 1, "dev-cfg-tok")
+				return respBytes(200, appendProtoBytes(nil, 1, appendProtoBytes(nil, 28, u))), nil
+			case "/fdfe/toc":
+				var toc []byte
+				if !acceptedTos.Load() {
+					toc = appendProtoString(toc, 7, "tos-tok")
+				} else {
+					toc = appendProtoString(toc, 22, "dfe-cookie-1")
+				}
+				return respBytes(200, appendProtoBytes(nil, 1, appendProtoBytes(nil, 6, toc))), nil
+			case "/fdfe/acceptTos":
+				acceptedTos.Store(true)
+				return respBytes(200, appendProtoBytes(nil, 1, nil)), nil
+			case "/fdfe/details":
+				ver := gplayVersion.Load().(string)
+				return respBytes(200, makeGPlayDetailsResp("com.google.android.GoogleCamera", ver, 9001)), nil
+			case "/fdfe/purchase":
+				if r.Header.Get("Authorization") != "Bearer ya29.session-token" {
+					return respBytes(401, nil), nil
+				}
+				return respBytes(200, makeGPlayBuyResp("dtok-xyz")), nil
+			case "/fdfe/delivery":
+				if r.URL.Query().Get("dtok") != "dtok-xyz" {
+					return respBytes(400, nil), nil
+				}
+				return respBytes(200, makeGPlayDeliveryResp(
+					"https://cdn.gplay.example/base.apk", baseAPK,
+					"config.arm64_v8a", "https://cdn.gplay.example/split-arm64.apk", arm64Split,
+				)), nil
+			}
+		case "cdn.gplay.example":
+			if r.Header.Get("Cookie") == "MarketDA=cookie-val" {
+				gotCookie.Store(true)
+			}
+			if r.URL.Path == "/base.apk" {
+				return respBytes(200, baseAPK), nil
+			}
+			if r.URL.Path == "/split-arm64.apk" {
+				return respBytes(200, arm64Split), nil
+			}
+		case "apkpure.example":
+			switch r.URL.Path {
+			case "/versions":
+				pb := makeAPKPureResponse([]apkpureCandidate{{
+					PackageName: "com.google.android.GoogleCamera",
+					VersionCode: 8500,
+					VersionName: "11.0.0",
+					AssetType:   "APK",
+					AssetURL:    "https://apkpure.example/fallback.apk",
+				}})
+				return respBytes(200, pb), nil
+			case "/fallback.apk":
+				return respBytes(200, apkpureFallbackAPK), nil
+			}
+		}
+		return respBytes(404, nil), nil
+	})}
+
+	// 1. OAuth -> AAS exchange helper works.
+	aas, err := exchangeGPlayOAuthToken(context.Background(), client, "https://gplay.example", "burner@example.com", "oauth2_4/once", 37)
+	if err != nil || aas != "aas_et/reusable-token" {
+		t.Fatalf("unexpected OAuth exchange result: aas=%q err=%v", aas, err)
+	}
+
+	c := defaults()
+	c.DataDir = t.TempDir()
+	c.APKPureURL = "https://apkpure.example/versions"
+	c.GPlayURL = "https://gplay.example"
+	c.GPlayEmail = "burner@example.com"
+	c.GPlayAASToken = aas
+	s := testStore(t)
+	e := &fakeEngine{inputCert: goodCert}
+	svc, err := newService(c, s, e, client)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Primary Google Play fetch with splits succeeds, passes Cookie, bundles into XAPK, and verifies cert.
+	var logBuf bytes.Buffer
+	req := BuildRequest{
+		PackageName:        "com.google.android.GoogleCamera",
+		Version:            "11.3.0",
+		Architectures:      []string{"arm64-v8a"},
+		ExpectedSignatures: []string{goodCert},
+	}
+	path, _, err := svc.resolveAndCacheAPK(context.Background(), req, &logBuf)
+	if err != nil {
+		t.Fatalf("expected GPlay primary fetch to succeed: %v\nlog:\n%s", err, logBuf.String())
+	}
+	if !gotCookie.Load() {
+		t.Fatalf("expected Google Play downloadAuthCookie to be sent on CDN download")
+	}
+	if !isSplitAPKArchive(path) {
+		t.Fatalf("expected GPlay base+split download to be bundled as split archive (.xapk)")
+	}
+	if !strings.Contains(logBuf.String(), "Fetched com.google.android.GoogleCamera 11.3.0 from Google Play") {
+		t.Fatalf("expected GPlay log line, got:\n%s", logBuf.String())
+	}
+
+	// 3. When Google Play serves a newer version than requested (11.3.0 != 11.0.0), automatically falls back to APKPure.
+	logBuf.Reset()
+	reqOlder := BuildRequest{
+		PackageName:        "com.google.android.GoogleCamera",
+		Version:            "11.0.0",
+		Architectures:      []string{"arm64-v8a"},
+		ExpectedSignatures: []string{goodCert},
+	}
+	fallbackPath, fallbackDigest, err := svc.resolveAndCacheAPK(context.Background(), reqOlder, &logBuf)
+	if err != nil {
+		t.Fatalf("expected APKPure fallback to succeed: %v\nlog:\n%s", err, logBuf.String())
+	}
+	if fallbackDigest != hashBytes(apkpureFallbackAPK) {
+		t.Fatalf("expected APKPure fallback APK digest, got %s", fallbackDigest)
+	}
+	if !strings.Contains(logBuf.String(), "falling back to APKPure") {
+		t.Fatalf("expected fallback log message, got:\n%s", logBuf.String())
+	}
+	if _, err := os.Stat(fallbackPath); err != nil {
+		t.Fatal(err)
+	}
+
+	// 4. Hard failure on signature mismatch from Google Play (must NOT fall back to APKPure).
+	reqBadSig := BuildRequest{
+		PackageName:        "com.google.android.GoogleCamera",
+		Version:            "11.3.0",
+		VersionCode:        9001,
+		Architectures:      []string{"arm64-v8a"},
+		ExpectedSignatures: []string{badCert},
+	}
+	logBuf.Reset()
+	if _, _, err := svc.resolveAndCacheAPK(context.Background(), reqBadSig, &logBuf); err == nil || !errors.Is(err, errStockSignatureMismatch) {
+		t.Fatalf("expected hard signature mismatch error without fallback, got: %v\nlog:\n%s", err, logBuf.String())
+	}
+	if strings.Contains(logBuf.String(), "falling back to APKPure") {
+		t.Fatalf("signature mismatch must never silently fall back to APKPure; log:\n%s", logBuf.String())
 	}
 }

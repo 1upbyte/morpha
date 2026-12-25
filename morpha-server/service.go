@@ -29,6 +29,7 @@ type Service struct {
 	files      sync.RWMutex
 	cacheMu    sync.Mutex
 	cacheLocks map[string]*cacheLock
+	gplay      gplaySession
 	wake       chan struct{}
 }
 

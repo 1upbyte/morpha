@@ -421,6 +421,28 @@ func (a *Service) resolveAndCacheAPK(ctx context.Context, r BuildRequest, log io
 		return "", "", err
 	}
 
+	fmt.Fprintf(log, "Resolving stock APK for %s %s...\n", r.PackageName, r.Version)
+	if a.c.gplayEnabled() {
+		tmpPath, sha256Hex, gpErr := a.fetchFromGooglePlay(ctx, r, expectedSigs, log)
+		if gpErr == nil {
+			if err = os.Rename(tmpPath, path); err != nil {
+				os.Remove(tmpPath)
+				return "", "", err
+			}
+			now := time.Now().Unix()
+			_, err = a.s.db.ExecContext(ctx, `INSERT INTO cache(key,family,version,digest,created_at,last_used_at) VALUES(?,?,?,?,?,?) ON CONFLICT(key) DO UPDATE SET digest=excluded.digest,last_used_at=excluded.last_used_at`, key, family, r.Version, sha256Hex, time.Now().UnixNano(), now)
+			if err != nil {
+				os.Remove(path)
+				return "", "", err
+			}
+			return path, sha256Hex, nil
+		}
+		if errors.Is(gpErr, errStockSignatureMismatch) {
+			return "", "", gpErr
+		}
+		fmt.Fprintf(log, "Google Play unavailable (%v); falling back to APKPure...\n", gpErr)
+	}
+
 	fmt.Fprintf(log, "Resolving %s %s from APKPure...\n", r.PackageName, r.Version)
 	candidates, err := a.fetchAPKPureCandidates(ctx, r.PackageName, r.Version, r.VersionCode, r.Architectures)
 	if err != nil {
@@ -552,10 +574,12 @@ func (a *Service) expectedSignaturesFor(r BuildRequest) []string {
 	return r.ExpectedSignatures
 }
 
+var errStockSignatureMismatch = errors.New("stock APK signature mismatch")
+
 func (a *Service) verifyTrustedInputAPK(ctx context.Context, pkg, path string, expectedSigs []string, log io.Writer) error {
 	rawCerts, err := a.engine.VerifyInputAPK(ctx, path)
 	if err != nil {
-		return fmt.Errorf("stock APK signature verification failed: %w", err)
+		return fmt.Errorf("%w: %v", errStockSignatureMismatch, err)
 	}
 	if len(rawCerts) == 0 {
 		// Fake/mock engine in unit tests that does not implement APK verification.
@@ -584,7 +608,7 @@ func (a *Service) verifyTrustedInputAPK(ctx context.Context, pkg, path string, e
 			}
 		}
 		if matchedCert == "" {
-			return fmt.Errorf("stock APK signing certificate %s does not match expected upstream signature for %s", certs[0], pkg)
+			return fmt.Errorf("%w: stock APK signing certificate %s does not match expected upstream signature for %s", errStockSignatureMismatch, certs[0], pkg)
 		}
 		fmt.Fprintf(log, "Verified stock APK signature against expected upstream certificate (%s)\n", matchedCert[:16])
 		return nil
@@ -592,7 +616,7 @@ func (a *Service) verifyTrustedInputAPK(ctx context.Context, pkg, path string, e
 	// Fallback: TOFU (Trust On First Use) pinned per package in SQLite.
 	pinned, cert, err := a.s.checkOrPinSignature(ctx, pkg, certs)
 	if err != nil {
-		return err
+		return fmt.Errorf("%w: %v", errStockSignatureMismatch, err)
 	}
 	if pinned {
 		fmt.Fprintf(log, "Pinned stock APK upstream certificate for %s (%s)\n", pkg, cert[:16])

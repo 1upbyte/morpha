@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
@@ -372,5 +373,137 @@ func TestRealAPKPureFetchAndSignatureVerification(t *testing.T) {
 	}
 	if job.Status != "failed" || !strings.Contains(job.Error, "does not match expected upstream signature") {
 		t.Fatalf("expected signature mismatch failure, got status=%s err=%q", job.Status, job.Error)
+	}
+}
+
+func TestRealHybridGPlayAndAPKPureFallback(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+
+	signedAPK, err := os.ReadFile("/fixtures/fixture-signed.apk")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bundleBytes, err := os.ReadFile("/fixtures/fixture.mpp")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	c := defaults()
+	c.DataDir = t.TempDir()
+	c.Keystore = "/secrets/signing.p12"
+	c.KeystorePassword = "fixture-password"
+	c.KeyPassword = "fixture-password"
+	c.APKPureURL = "http://apkpure.example/versions"
+	c.GPlayURL = "http://gplay.example"
+	c.GPlayEmail = "burner@example.com"
+	c.GPlayAASToken = "aas_et/test-token"
+	c.Tokens = map[string]string{"integration": testSecret}
+	c.BuildMemoryMB = 2048
+	c.BuildCPUs = 1
+
+	s, err := openStore(c.DataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.db.Close()
+	if err = s.syncTokens(c.Tokens); err != nil {
+		t.Fatal(err)
+	}
+	e, err := newJavaEngine(ctx, c)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		resp := func(code int, body []byte) *http.Response {
+			return &http.Response{StatusCode: code, Header: make(http.Header), Body: io.NopCloser(bytes.NewReader(body)), Request: r}
+		}
+		switch r.URL.Host {
+		case "gplay.example":
+			switch r.URL.Path {
+			case "/checkin":
+				return resp(200, makeGPlayCheckinResp(0x1122334455667788, "chk")), nil
+			case "/auth":
+				return resp(200, []byte("Auth=ya29.integration\n")), nil
+			case "/fdfe/uploadDeviceConfig":
+				return resp(200, appendProtoBytes(nil, 1, appendProtoBytes(nil, 28, appendProtoString(nil, 1, "devtok")))), nil
+			case "/fdfe/toc":
+				return resp(200, appendProtoBytes(nil, 1, appendProtoBytes(nil, 6, appendProtoString(nil, 22, "cookie")))), nil
+			case "/fdfe/details":
+				return resp(200, makeGPlayDetailsResp("com.example.fixture", "1.0", 1)), nil
+			case "/fdfe/purchase":
+				return resp(200, makeGPlayBuyResp("dtok-1")), nil
+			case "/fdfe/delivery":
+				return resp(200, makeGPlayDeliveryResp("http://cdn.gplay.example/fixture.apk", signedAPK, "", "", nil)), nil
+			}
+		case "cdn.gplay.example":
+			if r.URL.Path == "/fixture.apk" {
+				return resp(200, signedAPK), nil
+			}
+		case "apkpure.example":
+			if r.URL.Path == "/patches.mpp" {
+				return resp(200, bundleBytes), nil
+			}
+		}
+		return resp(404, nil), nil
+	})}
+
+	a, err := newService(c, s, e, client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = a.startup(); err != nil {
+		t.Fatal(err)
+	}
+	workers := a.run(ctx)
+	defer func() { cancel(); workers.Wait() }()
+
+	bundleDigest, _, err := fileDigest("/fixtures/fixture.mpp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := BuildRequest{
+		PackageName:        "com.example.fixture",
+		Version:            "1.0",
+		ExpectedSignatures: []string{e.cert},
+		Bundles: []Bundle{{
+			Source:  "fixture",
+			Version: "1",
+			Input:   Input{URL: "http://apkpure.example/patches.mpp", SHA256: bundleDigest},
+			Patches: []Patch{{Name: "Fixture patch", Options: map[string]json.RawMessage{
+				"enabled": json.RawMessage(`true`),
+				"label":   json.RawMessage(`"quoted \"text\" \\ path\nnext"`),
+			}}},
+		}},
+	}
+	data, _ := json.Marshal(request)
+	response := call(a.handler(), "POST", "/v1/builds", testSecret, data)
+	if response.Code != 202 {
+		t.Fatalf("submit failed: %d %s", response.Code, response.Body.String())
+	}
+	var submitted struct {
+		Job Job `json:"job"`
+	}
+	if err = json.Unmarshal(response.Body.Bytes(), &submitted); err != nil {
+		t.Fatal(err)
+	}
+	var job Job
+	for ctx.Err() == nil {
+		job, err = s.get(ctx, submitted.Job.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if job.Status == "succeeded" || job.Status == "failed" {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	logBytes, _ := os.ReadFile(filepath.Join(c.DataDir, "jobs", job.ID, "build.log"))
+	if job.Status != "succeeded" {
+		t.Fatalf("GPlay build failed: %s %s\n%s", job.Status, job.Error, logBytes)
+	}
+	if !strings.Contains(string(logBytes), "Fetched com.example.fixture 1.0 from Google Play") {
+		t.Fatalf("expected Google Play primary fetch in log:\n%s", logBytes)
 	}
 }
