@@ -91,6 +91,16 @@ class RemoteAutoUpdateCoordinator(
             val targetEntry = offeredTargets.firstOrNull { it.target.version == chosenVersion }
                 ?: recommendedEntry
             val targetVersionCode = targetEntry?.abiBuild(Build.SUPPORTED_ABIS)?.versionCode?.toLong()
+            val fallbackVersions = offeredTargets
+                .asSequence()
+                .filter { !it.target.isExperimental }
+                .mapNotNull { it.target.version }
+                .filter { ver ->
+                    ver != chosenVersion &&
+                        (installed.version.isBlank() || compareVersions(ver, installed.version) >= 0)
+                }
+                .distinct()
+                .toList()
 
             if (activeJobs.any { it.packageName == installed.originalPackageName && it.version == chosenVersion }) {
                 Log.d(
@@ -125,6 +135,7 @@ class RemoteAutoUpdateCoordinator(
                     installed = installed,
                     targetVersion = chosenVersion,
                     targetVersionCode = targetVersionCode,
+                    fallbackVersions = fallbackVersions,
                     arch = arch,
                     deviceAbis = deviceAbis
                 )
@@ -146,6 +157,7 @@ class RemoteAutoUpdateCoordinator(
         installed: InstalledApp,
         targetVersion: String,
         targetVersionCode: Long?,
+        fallbackVersions: List<String>,
         arch: app.morphe.patcher.patch.ApkArchitecture,
         deviceAbis: List<String>
     ): Boolean {
@@ -177,6 +189,7 @@ class RemoteAutoUpdateCoordinator(
             selectedPatches = selection,
             options = options,
             versionCode = targetVersionCode,
+            fallbackVersions = fallbackVersions,
             deviceAbis = deviceAbis
         )
 

@@ -45,6 +45,7 @@ import app.morphe.manager.util.PatchSelectionUtils.restrictTo
 import app.morphe.manager.util.PatchSelectionUtils.sanitizeForPatcher
 import app.morphe.patcher.apk.SplitArchive
 import app.morphe.patcher.patch.AppTarget
+import app.morphe.patcher.patch.compareVersions
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.StateFlow
 
@@ -393,6 +394,30 @@ class PatchFlow(
         }
 
         val current = session ?: return
+        val distinctVersions = current.compatibleVersions
+            .mapNotNull { it.target.version }
+            .distinct()
+        if (isExpertMode() && distinctVersions.size > 1 && !current.versionPicked) {
+            dialogs.advanceTo(HomeDialog.RemoteVersionPicker)
+            return
+        }
+        launchRemoteForSession(packageName, current, allowFallback = !current.versionPicked)
+    }
+
+    /** Proceeds after the user explicitly picked a version in Expert Mode's remote version picker. */
+    fun confirmRemoteVersionSelection() {
+        val current = session ?: return
+        val packageName = current.packageName ?: return
+        moveOn {
+            launchRemoteForSession(packageName, current, allowFallback = false)
+        }
+    }
+
+    private suspend fun launchRemoteForSession(
+        packageName: String,
+        current: PatchFlowSession,
+        allowFallback: Boolean
+    ) {
         val targetVersion = current.requestedVersion
             ?: current.selectedVersion?.target?.version
             ?: current.compatibleVersions.firstOrNull()?.target?.version
@@ -405,10 +430,26 @@ class PatchFlow(
         val targetEntry = current.compatibleVersions.firstOrNull { it.target.version == targetVersion }
             ?: current.selectedVersion
         val versionCode = targetEntry?.abiBuild(Build.SUPPORTED_ABIS)?.versionCode?.toLong()
+        val fallbackVersions = if (allowFallback) {
+            val installedVer = current.installedVersion
+            current.compatibleVersions
+                .asSequence()
+                .filter { !it.target.isExperimental }
+                .mapNotNull { it.target.version }
+                .filter { ver ->
+                    ver != targetVersion &&
+                        (installedVer.isNullOrBlank() || compareVersions(ver, installedVer) >= 0)
+                }
+                .distinct()
+                .toList()
+        } else {
+            emptyList()
+        }
         val selectedApp = SelectedApp.Remote(
             packageName = packageName,
             version = targetVersion,
-            versionCode = versionCode
+            versionCode = versionCode,
+            fallbackVersions = fallbackVersions
         )
         processSelectedApp(selectedApp, skipFileChecks = true)
     }

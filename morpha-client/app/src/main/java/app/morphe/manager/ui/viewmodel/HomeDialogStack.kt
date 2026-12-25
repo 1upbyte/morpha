@@ -35,6 +35,7 @@ sealed interface HomeDialog {
     data object DownloadInstructions : ApkSource
     data object FilePickerPrompt : ApkSource
     data object InstalledAppPicker : ApkSource
+    data object RemoteVersionPicker : ApkSource
     data object RemoteServerNotConfigured : ApkSource
 
     data class WrongPackage(val state: WrongPackageDialogState) : HomeDialog

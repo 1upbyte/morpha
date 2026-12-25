@@ -718,7 +718,12 @@ class BatchPatchCoordinator(
      */
     private fun materialize(item: BatchPatchItem): SelectedApp? {
         val source = item.source as? BatchApkSource.Remote ?: return null
-        return SelectedApp.Remote(item.packageName, source.version, source.versionCode)
+        return SelectedApp.Remote(
+            packageName = item.packageName,
+            version = source.version,
+            versionCode = source.versionCode,
+            fallbackVersions = source.fallbackVersions
+        )
     }
 
     /** Whether the source needs merging, known before it is copied into the workspace. */

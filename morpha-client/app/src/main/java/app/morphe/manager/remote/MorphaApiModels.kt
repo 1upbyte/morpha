@@ -30,6 +30,7 @@ data class RemoteBuildRequest(
     @SerialName("package_name") val packageName: String,
     val version: String,
     @SerialName("version_code") val versionCode: Long? = null,
+    @SerialName("fallback_versions") val fallbackVersions: List<String>? = null,
     val apk: RemoteInput? = null,
     @SerialName("patch_bundles") val patchBundles: List<RemoteBundle>,
     val architectures: List<String>? = null,

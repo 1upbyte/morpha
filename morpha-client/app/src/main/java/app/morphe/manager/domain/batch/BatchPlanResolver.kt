@@ -49,6 +49,7 @@ import app.morphe.manager.util.UNSPECIFIED_VERSION
 import app.morphe.manager.util.validateOptionPaths
 import app.morphe.manager.util.withoutFailingPaths
 import app.morphe.patcher.patch.ApkArchitecture
+import app.morphe.patcher.patch.compareVersions
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -167,8 +168,22 @@ class BatchPlanResolver(
         }
         val chosenVersion = chosenTarget?.target?.version ?: installedVersion
         val chosenVersionCode = chosenTarget?.abiBuild(Build.SUPPORTED_ABIS)?.versionCode?.toLong()
+        val fallbackVersions = scopedVersions
+            .asSequence()
+            .filter { !it.target.isExperimental }
+            .mapNotNull { it.target.version }
+            .filter { ver ->
+                ver != chosenVersion &&
+                    (installedVersion.isNullOrBlank() || compareVersions(ver, installedVersion) >= 0)
+            }
+            .distinct()
+            .toList()
         val source = remoteSource ?: chosenVersion?.takeIf { it.isNotBlank() }?.let { ver ->
-            BatchApkSource.Remote(version = ver, versionCode = chosenVersionCode)
+            BatchApkSource.Remote(
+                version = ver,
+                versionCode = chosenVersionCode,
+                fallbackVersions = fallbackVersions
+            )
         }
 
         /** Blocks the item without a source, which is every reason it has to be replaced. */

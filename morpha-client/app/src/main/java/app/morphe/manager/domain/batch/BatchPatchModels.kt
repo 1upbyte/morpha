@@ -64,7 +64,8 @@ sealed interface BatchApkSource {
     /** Target version whose stock APK is fetched automatically by morpha-server. */
     data class Remote(
         override val version: String,
-        override val versionCode: Long? = null
+        override val versionCode: Long? = null,
+        val fallbackVersions: List<String> = emptyList()
     ) : BatchApkSource
 
     /** Original APK kept by the manager after a previous patch, ready to use as is. */

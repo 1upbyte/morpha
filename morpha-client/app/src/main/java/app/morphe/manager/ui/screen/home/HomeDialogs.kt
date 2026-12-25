@@ -199,6 +199,68 @@ private fun DialogHostScope.PatchFlowDialog(
             isPrimaryDestructive = false
         )
 
+        HomeDialog.RemoteVersionPicker -> {
+            val s = session ?: return
+            val distinctEntries = remember(s.compatibleVersions) {
+                s.compatibleVersions
+                    .filter { !it.target.version.isNullOrBlank() }
+                    .distinctBy { it.target.version }
+            }
+            val selectedVersion = s.selectedVersion?.target?.version ?: s.recommendedVersion?.version
+            AppDialog(
+                onDismissRequest = flow::backFromApkSource,
+                title = s.appName,
+                description = "Select the version for morpha-server to fetch and patch.",
+                footer = {
+                    AppDialogActions(
+                        actions = listOf(
+                            DialogAction(
+                                text = stringResource(R.string.continue_),
+                                onClick = flow::confirmRemoteVersionSelection
+                            ),
+                            DialogAction(
+                                text = stringResource(android.R.string.cancel),
+                                onClick = flow::backFromApkSource
+                            )
+                        )
+                    )
+                }
+            ) {
+                Column(
+                    modifier = Modifier.fillMaxWidth().selectableGroup(),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    distinctEntries.forEach { entry ->
+                        val ver = entry.target.version ?: return@forEach
+                        val isSelected = ver == selectedVersion
+                        val badge = when {
+                            ver == s.recommendedVersion?.version -> "Recommended"
+                            entry.target.isExperimental -> "Experimental"
+                            else -> "Compatible"
+                        }
+                        RadioSelectionCard(
+                            selected = isSelected,
+                            onSelect = { flow.selectVersion(entry) }
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "v$ver",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = dialogTextColor()
+                                )
+                                Text(
+                                    text = "$badge • ${entry.bundleName}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = dialogSecondaryTextColor()
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // Dialog 1: APK availability
         HomeDialog.ApkAvailability -> ApkAvailabilityDialog(
             appName = (session ?: return).appName,

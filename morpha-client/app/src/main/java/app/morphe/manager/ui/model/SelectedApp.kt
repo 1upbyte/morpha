@@ -47,6 +47,7 @@ sealed interface SelectedApp : Parcelable {
         override val packageName: String,
         override val version: String,
         override val versionCode: Long? = null,
+        val fallbackVersions: List<String> = emptyList(),
         val existingJobId: String? = null
     ) : SelectedApp
 }

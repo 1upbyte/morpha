@@ -218,7 +218,8 @@ class PatcherWorker(
                     version = remoteInput.version,
                     selectedPatches = args.selectedPatches,
                     options = restrictedOptions,
-                    versionCode = remoteInput.versionCode
+                    versionCode = remoteInput.versionCode,
+                    fallbackVersions = remoteInput.fallbackVersions
                 )
                 args.logger.info("Submitting remote build for ${request.packageName} ${request.version} (${request.patchBundles.sumOf { it.patches.size }} patches)")
                 val response = remoteBuildRepository.submitBuild(
@@ -243,6 +244,7 @@ class PatcherWorker(
             var job = initialJob
             var logOffset = 0L
             var lastStage = ""
+            var reportedCompletedPatches = 0
 
             suspend fun drainRemoteLogs(jobId: String) {
                 runCatching {
@@ -250,7 +252,13 @@ class PatcherWorker(
                     if (chunk.available && chunk.nextOffset > logOffset) {
                         logOffset = chunk.nextOffset
                         chunk.text.lineSequence().forEach { line ->
-                            if (line.isNotEmpty()) args.logger.info("[server] $line")
+                            if (line.isNotEmpty()) {
+                                args.logger.info("[server] $line")
+                                if (line.startsWith("INFO: ") && line.endsWith(" succeeded")) {
+                                    reportedCompletedPatches++
+                                    args.onPatchCompleted()
+                                }
+                            }
                         }
                     }
                 }
@@ -342,7 +350,7 @@ class PatcherWorker(
                 "Remote build succeeded: ${result.packageName} ${result.version}, " +
                         "${result.appliedPatches.size} applied patches, sha256=${result.sha256.take(12)}..."
             )
-            repeat(result.appliedPatches.size) {
+            repeat((result.appliedPatches.size - reportedCompletedPatches).coerceAtLeast(0)) {
                 args.onPatchCompleted()
             }
 

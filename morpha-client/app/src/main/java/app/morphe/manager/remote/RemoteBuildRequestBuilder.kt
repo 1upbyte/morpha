@@ -38,6 +38,7 @@ class RemoteBuildRequestBuilder(
         selectedPatches: PatchSelection,
         options: Options,
         versionCode: Long? = null,
+        fallbackVersions: List<String> = emptyList(),
         deviceAbis: List<String> = Build.SUPPORTED_ABIS?.toList().orEmpty()
     ): RemoteBuildRequest = withContext(Dispatchers.IO) {
         val snapshot = patchBundleRepository.awaitSnapshot()
@@ -104,7 +105,18 @@ class RemoteBuildRequestBuilder(
         val stripLibs = prefs.stripUnusedNativeLibs.get()
         val compatibleDeviceAbis = deviceAbis.filter { it in SUPPORTED_REMOTE_ABIS }.distinct()
         val architectures = if (stripLibs) {
-            compatibleDeviceAbis.firstOrNull()?.let { listOf(it) }
+            val primary = compatibleDeviceAbis.firstOrNull()
+            when {
+                primary == null -> null
+                // Hybrid x86+ARM translation devices (e.g. x86_64 + arm64-v8a Chromebooks/emulators)
+                // need their ARM translation ABI included so ARM64-only apps (YouTube Music, Reddit, etc.)
+                // can still be resolved and installed.
+                primary == "x86_64" || primary == "x86" -> {
+                    val armFallback = compatibleDeviceAbis.firstOrNull { it == "arm64-v8a" || it == "armeabi-v7a" }
+                    listOfNotNull(primary, armFallback)
+                }
+                else -> listOf(primary)
+            }
         } else {
             // Still send all device-supported ABIs so morpha-server never fetches a foreign-ABI APK
             // (e.g. armeabi-v7a or x86_64 on an arm64-v8a-only device).
@@ -118,10 +130,18 @@ class RemoteBuildRequestBuilder(
             ?.sorted()
             ?.takeIf { it.isNotEmpty() }
 
+        val cleanFallbacks = fallbackVersions
+            .map { it.trim() }
+            .filter { it.isNotEmpty() && it != version }
+            .distinct()
+            .take(16)
+            .takeIf { it.isNotEmpty() }
+
         RemoteBuildRequest(
             packageName = packageName,
             version = version,
             versionCode = versionCode?.takeIf { it > 0L },
+            fallbackVersions = cleanFallbacks,
             patchBundles = bundles.sortedBy { it.source },
             architectures = architectures,
             expectedSignatures = expectedSignatures
