@@ -350,6 +350,10 @@ func (e *javaEngine) Patch(ctx context.Context, work string, r BuildRequest, out
 		if r.VersionCode > 0 && report.Success && len(report.FailedPatches) == 0 &&
 			report.PackageName == r.PackageName && report.PackageVersion == r.Version {
 			fmt.Fprintln(out, "Retrying with --force for alternate DPI versionCode of matching version")
+			_ = os.RemoveAll(filepath.Join(work, "tmp"))
+			_ = os.MkdirAll(filepath.Join(work, "tmp"), 0700)
+			_ = os.Remove(filepath.Join(work, "unsigned.apk"))
+			_ = os.Remove(filepath.Join(work, "report.json"))
 			report, err = runPatch(true)
 			if err != nil {
 				return report, err
@@ -391,10 +395,13 @@ func (w *optionLog) Write(p []byte) (int, error) {
 
 func validateReport(r BuildRequest, report EngineReport) error {
 	if !report.Success || len(report.FailedPatches) > 0 {
+		if report.FailureReason != "" {
+			return fmt.Errorf("Morphe reported a failed build: %s", report.FailureReason)
+		}
 		return errors.New("Morphe reported a failed or partial build")
 	}
 	if report.PackageName != r.PackageName || report.PackageVersion != r.Version {
-		return errors.New("downloaded APK does not match requested package/version")
+		return fmt.Errorf("downloaded APK (%s %s) does not match requested %s %s", report.PackageName, report.PackageVersion, r.PackageName, r.Version)
 	}
 	applied := map[string]bool{}
 	for _, name := range report.AppliedPatches {
@@ -444,11 +451,16 @@ func (e *javaEngine) VerifyInputAPK(ctx context.Context, path string) ([]string,
 			rc.Close()
 			return nil, err
 		}
-		_, copyErr := io.Copy(outFile, io.LimitReader(rc, (512<<20)+1))
+		const maxSplitSize = 512 << 20
+		written, copyErr := io.Copy(outFile, io.LimitReader(rc, maxSplitSize+1))
 		closeErr := outFile.Close()
 		rc.Close()
 		if copyErr != nil {
 			return nil, copyErr
+		}
+		if written > maxSplitSize {
+			os.Remove(splitPath)
+			return nil, errors.New("split APK entry exceeds size limit")
 		}
 		if closeErr != nil {
 			return nil, closeErr
@@ -476,7 +488,11 @@ func (e *javaEngine) VerifyInputAPK(ctx context.Context, path string) ([]string,
 
 func (e *javaEngine) verifySingleAPKCerts(ctx context.Context, apkPath string) ([]string, error) {
 	c := e.c
-	jvmArgs := []string{"-Xmx" + strconv.Itoa(c.BuildMemoryMB/2) + "m", "-XX:ActiveProcessorCount=" + strconv.Itoa(c.BuildCPUs)}
+	verifyHeap := min(c.BuildMemoryMB/2, 512)
+	if verifyHeap < 128 {
+		verifyHeap = 128
+	}
+	jvmArgs := []string{"-Xmx" + strconv.Itoa(verifyHeap) + "m", "-XX:ActiveProcessorCount=" + strconv.Itoa(c.BuildCPUs)}
 	verify := append(jvmArgs, "-cp", c.SignerClasspath, "com.android.apksigner.ApkSignerTool", "verify", "--print-certs", apkPath)
 	var out bytes.Buffer
 	if err := runProcess(ctx, c.Java, verify, minimalEnv(), &out); err != nil {

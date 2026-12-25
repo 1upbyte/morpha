@@ -1031,14 +1031,16 @@ func TestAPKPureFetchABISelectionAndSignatureVerification(t *testing.T) {
 		t.Fatalf("expected signature mismatch rejection, got: %v", err)
 	}
 
-	// TOFU pinning when ExpectedSignatures is empty: first fetch pins goodCert, later cert change fails.
+	// TOFU pinning when ExpectedSignatures is empty: first fetch pins goodCert, later uncached fetch with different cert fails.
 	reqTofu := req
 	reqTofu.ExpectedSignatures = nil
 	if _, _, err := svc.resolveAndCacheAPK(context.Background(), reqTofu, &bytes.Buffer{}); err != nil {
 		t.Fatalf("TOFU first pin failed: %v", err)
 	}
 	e.inputCert = badCert
-	if _, _, err := svc.resolveAndCacheAPK(context.Background(), reqTofu, &bytes.Buffer{}); err == nil || !strings.Contains(err.Error(), "previously pinned certificate") {
+	reqTofuNew := reqTofu
+	reqTofuNew.VersionCode = 101 // distinct cache key simulates a newly fetched release
+	if _, _, err := svc.resolveAndCacheAPK(context.Background(), reqTofuNew, &bytes.Buffer{}); err == nil || !strings.Contains(err.Error(), "previously pinned certificate") {
 		t.Fatalf("expected TOFU mismatch rejection, got: %v", err)
 	}
 }
@@ -1277,5 +1279,134 @@ func TestHybridGPlayPrimaryAndAPKPureFallback(t *testing.T) {
 	}
 	if strings.Contains(logBuf.String(), "falling back to APKPure") {
 		t.Fatalf("signature mismatch must never silently fall back to APKPure; log:\n%s", logBuf.String())
+	}
+}
+
+func TestAPKPureSameVersionCodeABIsAndCacheCertReuseAndOmitEmptyAPK(t *testing.T) {
+	// 1. splitFilenameABI must not confuse x86_64 with x86.
+	if got := splitFilenameABI("config.x86_64.apk"); got != "x86_64" {
+		t.Fatalf("expected x86_64, got %q", got)
+	}
+	if got := splitFilenameABI("config.x86.apk"); got != "x86" {
+		t.Fatalf("expected x86, got %q", got)
+	}
+	if got := splitFilenameABI("split_config.arm64_v8a.apk"); got != "arm64-v8a" {
+		t.Fatalf("expected arm64-v8a, got %q", got)
+	}
+
+	// 2. Omitted APK must serialize without `"apk"` field.
+	reqJSON, err := json.Marshal(BuildRequest{PackageName: "com.example.app", Version: "1.0"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(reqJSON), `"apk"`) {
+		t.Fatalf("expected omitted APK to be excluded from JSON, got: %s", reqJSON)
+	}
+
+	// 3. Same versionCode sharing armeabi-v7a and arm64-v8a XAPKs must NOT skip the arm64-v8a variant.
+	arm32 := makeZipBytes(t, map[string][]byte{"lib/armeabi-v7a/liba.so": []byte("32")})
+	arm64 := makeZipBytes(t, map[string][]byte{"lib/arm64-v8a/liba.so": []byte("64")})
+	arm32SHA1 := fmt.Sprintf("%x", func() [20]byte { var a [20]byte; copy(a[:], "11111111111111111111"); return a }())
+	_ = arm32SHA1
+	goodCert := strings.Repeat("d", 64)
+
+	pb := makeAPKPureResponse([]apkpureCandidate{
+		{PackageName: "com.google.android.youtube", VersionCode: 1561325216, VersionName: "21.51.370", AssetType: "XAPK", AssetURL: "https://apkpure.example/yt-arm32.xapk"},
+		{PackageName: "com.google.android.youtube", VersionCode: 1561325216, VersionName: "21.51.370", AssetType: "XAPK", AssetURL: "https://apkpure.example/yt-arm64.xapk"},
+	})
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		resp := func(b []byte) *http.Response {
+			return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(bytes.NewReader(b)), Request: r}
+		}
+		switch r.URL.Path {
+		case "/versions":
+			return resp(pb), nil
+		case "/yt-arm32.xapk":
+			return resp(arm32), nil
+		case "/yt-arm64.xapk":
+			return resp(arm64), nil
+		}
+		return &http.Response{StatusCode: 404, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("")), Request: r}, nil
+	})}
+
+	var verifyCalls atomic.Int32
+	c := defaults()
+	c.DataDir = t.TempDir()
+	c.APKPureURL = "https://apkpure.example/versions"
+	s := testStore(t)
+	e := &countingVerifyEngine{fakeEngine: fakeEngine{inputCert: goodCert}, verifyCalls: &verifyCalls}
+	svc, err := newService(c, s, e, client)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	req := BuildRequest{
+		PackageName:        "com.google.android.youtube",
+		Version:            "21.51.370",
+		VersionCode:        1561325216,
+		Architectures:      []string{"arm64-v8a"},
+		ExpectedSignatures: []string{goodCert},
+	}
+	var logBuf bytes.Buffer
+	_, digest, err := svc.resolveAndCacheAPK(context.Background(), req, &logBuf)
+	if err != nil {
+		t.Fatalf("expected same-versionCode arm64 fallback to succeed: %v\nlog:\n%s", err, logBuf.String())
+	}
+	if digest != hashBytes(arm64) {
+		t.Fatalf("expected arm64 digest, got %s", digest)
+	}
+	if verifyCalls.Load() != 1 {
+		t.Fatalf("expected 1 VerifyInputAPK call on initial fetch, got %d", verifyCalls.Load())
+	}
+
+	// Second call hits cache and must reuse cached certs without invoking apksigner again.
+	if _, _, err := svc.resolveAndCacheAPK(context.Background(), req, &bytes.Buffer{}); err != nil {
+		t.Fatalf("cached fetch failed: %v", err)
+	}
+	if verifyCalls.Load() != 1 {
+		t.Fatalf("expected cache hit to reuse cached cert list without calling VerifyInputAPK again, got %d calls", verifyCalls.Load())
+	}
+}
+
+type countingVerifyEngine struct {
+	fakeEngine
+	verifyCalls *atomic.Int32
+}
+
+func (e *countingVerifyEngine) VerifyInputAPK(ctx context.Context, path string) ([]string, error) {
+	e.verifyCalls.Add(1)
+	return e.fakeEngine.VerifyInputAPK(ctx, path)
+}
+
+func TestDownloadTransportPrefersIPv4AndFallsBackAcrossPublicIPs(t *testing.T) {
+	var tried []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte("ok"))
+	}))
+	defer server.Close()
+	_, port, _ := net.SplitHostPort(server.Listener.Addr().String())
+	tr := &publicTransport{
+		lookup: func(context.Context, string) ([]netip.Addr, error) {
+			return []netip.Addr{
+				netip.MustParseAddr("2606:4700::1"), // IPv6 first in DNS
+				netip.MustParseAddr("93.184.216.34"),
+			}, nil
+		},
+		dial: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			tried = append(tried, addr)
+			if strings.HasPrefix(addr, "93.184.216.34:") {
+				return (&net.Dialer{}).DialContext(ctx, network, server.Listener.Addr().String())
+			}
+			return nil, errors.New("network unreachable")
+		},
+	}
+	req, _ := http.NewRequest(http.MethodGet, "http://example.org:"+port+"/file", nil)
+	resp, err := tr.RoundTrip(req)
+	if err != nil {
+		t.Fatalf("expected IPv4-first connect to succeed: %v (tried=%v)", err, tried)
+	}
+	resp.Body.Close()
+	if len(tried) != 1 || !strings.HasPrefix(tried[0], "93.184.216.34:") {
+		t.Fatalf("expected IPv4 to be tried first, got tried=%v", tried)
 	}
 }

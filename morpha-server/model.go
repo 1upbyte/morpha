@@ -31,7 +31,7 @@ type BuildRequest struct {
 	PackageName        string   `json:"package_name"`
 	Version            string   `json:"version"`
 	VersionCode        int64    `json:"version_code,omitempty"`
-	APK                Input    `json:"apk,omitempty"`
+	APK                Input    `json:"apk,omitzero"`
 	Bundles            []Bundle `json:"patch_bundles"`
 	Architectures      []string `json:"architectures,omitempty"`
 	ExpectedSignatures []string `json:"expected_signatures,omitempty"`
@@ -107,18 +107,24 @@ func (r *BuildRequest) normalize() error {
 		in.SHA256 = strings.ToLower(in.SHA256)
 	}
 	sort.Slice(r.Bundles, func(i, j int) bool { return r.Bundles[i].Source < r.Bundles[j].Source })
-	seen := map[string]bool{}
-	for _, a := range r.Architectures {
-		if (a != "arm64-v8a" && a != "armeabi-v7a" && a != "x86" && a != "x86_64") || seen[a] {
-			return fmt.Errorf("invalid or duplicate architecture")
+	if len(r.Architectures) == 0 {
+		r.Architectures = nil
+	} else {
+		seen := map[string]bool{}
+		for _, a := range r.Architectures {
+			if (a != "arm64-v8a" && a != "armeabi-v7a" && a != "x86" && a != "x86_64") || seen[a] {
+				return fmt.Errorf("invalid or duplicate architecture")
+			}
+			seen[a] = true
 		}
-		seen[a] = true
+		sort.Strings(r.Architectures)
 	}
-	sort.Strings(r.Architectures)
 	if len(r.ExpectedSignatures) > 16 {
 		return errors.New("too many expected_signatures")
 	}
-	if len(r.ExpectedSignatures) > 0 {
+	if len(r.ExpectedSignatures) == 0 {
+		r.ExpectedSignatures = nil
+	} else {
 		seenSig := map[string]bool{}
 		cleanSigs := make([]string, 0, len(r.ExpectedSignatures))
 		for _, sig := range r.ExpectedSignatures {
@@ -148,7 +154,7 @@ func randomID() string {
 }
 
 func (r BuildRequest) family() string {
-	r.Version, r.VersionCode, r.APK = "", 0, Input{}
+	r.Version, r.VersionCode, r.APK, r.ExpectedSignatures = "", 0, Input{}, nil
 	r.Bundles = append([]Bundle(nil), r.Bundles...)
 	for i := range r.Bundles {
 		r.Bundles[i].Version = ""

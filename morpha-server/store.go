@@ -51,6 +51,7 @@ func openStore(dir string) (*Store, error) {
 	CREATE INDEX IF NOT EXISTS history ON jobs(family,updated_at);
 	CREATE TABLE IF NOT EXISTS cache(
 	 key TEXT PRIMARY KEY, family TEXT NOT NULL, version TEXT NOT NULL, digest TEXT NOT NULL,
+	 certs TEXT NOT NULL DEFAULT '',
 	 created_at INTEGER NOT NULL, last_used_at INTEGER NOT NULL);
 	CREATE TABLE IF NOT EXISTS package_signatures(
 	 package_name TEXT PRIMARY KEY, cert_sha256 TEXT NOT NULL, first_seen_at INTEGER NOT NULL);
@@ -59,6 +60,8 @@ func openStore(dir string) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
+	// Seamless upgrade for existing v1 databases created before the cache.certs column existed.
+	_, _ = db.Exec(`ALTER TABLE cache ADD COLUMN certs TEXT NOT NULL DEFAULT ''`)
 	if err := os.Chmod(filepath.Join(dir, "morpha.db"), 0600); err != nil {
 		db.Close()
 		return nil, err
@@ -147,7 +150,12 @@ func (s *Store) submit(ctx context.Context, r BuildRequest, engine string) (Job,
 		Request BuildRequest
 		Engine  string
 	}{r, engine})
-	res, err := s.db.ExecContext(ctx, `INSERT INTO jobs(id,fingerprint,family,status,stage,request,created_at,updated_at,last_fetch_at) VALUES(?,?,?,'queued','queued',?,?,?,?) ON CONFLICT DO NOTHING`, id, fingerprint, r.family(), b, now, now, now)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return Job{}, false, err
+	}
+	defer tx.Rollback()
+	res, err := tx.ExecContext(ctx, `INSERT INTO jobs(id,fingerprint,family,status,stage,request,created_at,updated_at,last_fetch_at) VALUES(?,?,?,'queued','queued',?,?,?,?) ON CONFLICT DO NOTHING`, id, fingerprint, r.family(), b, now, now, now)
 	if err != nil {
 		return Job{}, false, err
 	}
@@ -155,8 +163,14 @@ func (s *Store) submit(ctx context.Context, r BuildRequest, engine string) (Job,
 	if err != nil {
 		return Job{}, false, err
 	}
-	j, err := scanJob(s.db.QueryRowContext(ctx, `SELECT `+jobCols+` FROM jobs WHERE fingerprint=? AND status IN ('queued','running','succeeded')`, fingerprint))
-	return j, n == 0, err
+	j, err := scanJob(tx.QueryRowContext(ctx, `SELECT `+jobCols+` FROM jobs WHERE fingerprint=? AND status IN ('queued','running','succeeded')`, fingerprint))
+	if err != nil {
+		return Job{}, false, err
+	}
+	if err = tx.Commit(); err != nil {
+		return Job{}, false, err
+	}
+	return j, n == 0, nil
 }
 
 func (s *Store) get(ctx context.Context, id string) (Job, error) {

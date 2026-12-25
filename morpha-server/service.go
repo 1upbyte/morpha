@@ -302,11 +302,20 @@ func (a *Service) build(ctx context.Context, j Job) {
 		defer logFile.Close()
 		log := &cappedLog{out: logFile, remaining: a.c.MaxLogBytes}
 		fmt.Fprintf(log, "Build %s, attempt %d\n", j.ID, j.Attempts)
+		// Bound downloads + cert verification so a stalled upstream CDN cannot permanently leak a worker slot.
+		dlTimeout := time.Duration(a.c.BuildTimeoutSecs) * time.Second
+		if dlTimeout < 10*time.Minute {
+			dlTimeout = 10 * time.Minute
+		}
+		dlCtx, stopDL := context.WithTimeout(ctx, dlTimeout)
+		defer stopDL()
 		if err = a.s.stage(j.ID, "downloading_apk"); err != nil {
 			return err
 		}
-		path, digest, err := a.resolveAndCacheAPK(ctx, j.Request, log)
+		path, digest, err := a.resolveAndCacheAPK(dlCtx, j.Request, log)
 		if err != nil {
+			fmt.Fprintf(log, "\nBuild failed: %v\n", err)
+			_ = logFile.Sync()
 			return err
 		}
 		inputName := "input.apk"
@@ -314,6 +323,8 @@ func (a *Service) build(ctx context.Context, j Job) {
 			inputName = "input.xapk"
 		}
 		if err = copyRegular(path, filepath.Join(work, inputName)); err != nil {
+			fmt.Fprintf(log, "\nBuild failed: %v\n", err)
+			_ = logFile.Sync()
 			return err
 		}
 		inputs := []InputRecord{{Source: j.Request.PackageName, Version: j.Request.Version, SHA256: digest}}
@@ -321,15 +332,20 @@ func (a *Service) build(ctx context.Context, j Job) {
 			return err
 		}
 		for i, b := range j.Request.Bundles {
-			path, digest, err = a.cached(ctx, b.Input, "patches:"+b.Source, b.Version)
+			path, digest, err = a.cached(dlCtx, b.Input, "patches:"+b.Source, b.Version)
 			if err != nil {
+				fmt.Fprintf(log, "\nBuild failed: %v\n", err)
+				_ = logFile.Sync()
 				return err
 			}
 			if err = copyRegular(path, filepath.Join(work, "bundle-"+strconv.Itoa(i)+".mpp")); err != nil {
+				fmt.Fprintf(log, "\nBuild failed: %v\n", err)
+				_ = logFile.Sync()
 				return err
 			}
 			inputs = append(inputs, InputRecord{Source: b.Source, Version: b.Version, SHA256: digest})
 		}
+		stopDL()
 		buildCtx, cancel := context.WithTimeout(ctx, time.Duration(a.c.BuildTimeoutSecs)*time.Second)
 		defer cancel()
 		if err = a.s.stage(j.ID, "patching"); err != nil {

@@ -12,6 +12,7 @@ import (
 	"net/netip"
 	"net/url"
 	"strings"
+	"time"
 )
 
 var reservedPrefixes = func() []netip.Prefix {
@@ -66,9 +67,10 @@ type publicTransport struct {
 }
 
 func newDownloadClient(proxy string) (*http.Client, error) {
+	dialer := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}
 	t := &publicTransport{lookup: func(ctx context.Context, h string) ([]netip.Addr, error) {
 		return net.DefaultResolver.LookupNetIP(ctx, "ip", h)
-	}, dial: (&net.Dialer{}).DialContext}
+	}, dial: dialer.DialContext}
 	if proxy != "" {
 		p, err := url.Parse(proxy)
 		if err != nil || p.Host == "" || (p.Scheme != "http" && p.Scheme != "https" && p.Scheme != "socks5" && p.Scheme != "socks5h") {
@@ -99,6 +101,19 @@ func (t *publicTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 			return nil, errors.New("download destination resolves to a non-public address")
 		}
 	}
+	// Prefer IPv4 addresses first so IPv4-only Docker containers don't fail on AAAA-first DNS,
+	// while still falling back across all validated public IPs.
+	ordered := make([]netip.Addr, 0, len(ips))
+	for _, ip := range ips {
+		if ip.Unmap().Is4() {
+			ordered = append(ordered, ip.Unmap())
+		}
+	}
+	for _, ip := range ips {
+		if !ip.Unmap().Is4() {
+			ordered = append(ordered, ip)
+		}
+	}
 	port := u.Port()
 	if port == "" {
 		if u.Scheme == "https" {
@@ -107,12 +122,14 @@ func (t *publicTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 			port = "80"
 		}
 	}
-	cloned := req.Clone(req.Context())
-	urlCopy := *u
-	urlCopy.Host = net.JoinHostPort(ips[0].String(), port)
-	cloned.URL = &urlCopy
-	cloned.Host = u.Host
-	tr := &http.Transport{DialContext: t.dial, DisableKeepAlives: true, DisableCompression: true, TLSClientConfig: &tls.Config{ServerName: u.Hostname(), MinVersion: tls.VersionTLS12}}
+	tr := &http.Transport{
+		DialContext:           t.dial,
+		DisableKeepAlives:     true,
+		DisableCompression:    true,
+		TLSHandshakeTimeout:   15 * time.Second,
+		ResponseHeaderTimeout: 30 * time.Second,
+		TLSClientConfig:       &tls.Config{ServerName: u.Hostname(), MinVersion: tls.VersionTLS12},
+	}
 	if t.proxy != nil {
 		if t.proxy.Scheme == "http" || t.proxy.Scheme == "https" {
 			tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
@@ -122,12 +139,37 @@ func (t *publicTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 			tr.Proxy = http.ProxyURL(t.proxy)
 		}
 	}
-	resp, err := tr.RoundTrip(cloned)
-	if err != nil {
+	canRetryBody := req.Body == nil || req.Body == http.NoBody || req.GetBody != nil
+	var lastErr error
+	for i, ip := range ordered {
+		if i > 0 {
+			if !canRetryBody || req.Context().Err() != nil {
+				break
+			}
+		}
+		cloned := req.Clone(req.Context())
+		if i > 0 && req.GetBody != nil {
+			body, err := req.GetBody()
+			if err != nil {
+				break
+			}
+			cloned.Body = body
+		}
+		urlCopy := *u
+		urlCopy.Host = net.JoinHostPort(ip.String(), port)
+		cloned.URL = &urlCopy
+		cloned.Host = u.Host
+		resp, err := tr.RoundTrip(cloned)
+		if err == nil {
+			resp.Request = req
+			return resp, nil
+		}
+		lastErr = err
+	}
+	if lastErr != nil {
 		return nil, fmt.Errorf("download connection failed")
 	}
-	resp.Request = req
-	return resp, nil
+	return nil, fmt.Errorf("download connection failed")
 }
 
 type bufferedConn struct {

@@ -149,18 +149,18 @@ func exchangeGPlayOAuthToken(ctx context.Context, client *http.Client, baseURL, 
 	return "", fmt.Errorf("Google Play OAuth exchange failed (HTTP %d)", resp.StatusCode)
 }
 
-func (a *Service) fetchFromGooglePlay(ctx context.Context, r BuildRequest, expectedSigs []string, log io.Writer) (string, string, error) {
+func (a *Service) fetchFromGooglePlay(ctx context.Context, r BuildRequest, expectedSigs []string, log io.Writer) (string, string, []string, error) {
 	if !a.c.gplayEnabled() {
-		return "", "", errors.New("Google Play not configured")
+		return "", "", nil, errors.New("Google Play not configured")
 	}
 	if err := a.ensureGPlaySession(ctx, r.Architectures, false); err != nil {
-		return "", "", err
+		return "", "", nil, err
 	}
 
 	details, detErr := a.gplayDetails(ctx, r.PackageName, r.Architectures)
 	if detErr != nil && errors.Is(detErr, errGPlayUnauthorized) {
 		if err := a.ensureGPlaySession(ctx, r.Architectures, true); err != nil {
-			return "", "", err
+			return "", "", nil, err
 		}
 		details, detErr = a.gplayDetails(ctx, r.PackageName, r.Architectures)
 	}
@@ -171,48 +171,49 @@ func (a *Service) fetchFromGooglePlay(ctx context.Context, r BuildRequest, expec
 	} else if r.VersionCode > 0 {
 		targetVC = r.VersionCode
 	} else if detErr != nil {
-		return "", "", detErr
+		return "", "", nil, detErr
 	} else {
-		return "", "", fmt.Errorf("Google Play currently serves %s (wanted %s)", details.VersionString, r.Version)
+		return "", "", nil, fmt.Errorf("Google Play currently serves %s (wanted %s)", details.VersionString, r.Version)
 	}
 
 	fmt.Fprintf(log, "Trying Google Play for %s %s (versionCode=%d)...\n", r.PackageName, r.Version, targetVC)
 	delivery, err := a.gplayPurchaseAndDeliver(ctx, r.PackageName, targetVC, r.Architectures)
 	if err != nil && errors.Is(err, errGPlayUnauthorized) {
 		if authErr := a.ensureGPlaySession(ctx, r.Architectures, true); authErr != nil {
-			return "", "", authErr
+			return "", "", nil, authErr
 		}
 		delivery, err = a.gplayPurchaseAndDeliver(ctx, r.PackageName, targetVC, r.Architectures)
 	}
 	if err != nil {
-		return "", "", err
+		return "", "", nil, err
 	}
 	if delivery.DownloadURL == "" {
-		return "", "", errors.New("Google Play returned no APK download URL")
+		return "", "", nil, errors.New("Google Play returned no APK download URL")
 	}
 
 	tmpPath, sha256Hex, err := a.downloadGPlayArchive(ctx, r.PackageName, delivery, r.APK.SHA256)
 	if err != nil {
-		return "", "", err
+		return "", "", nil, err
 	}
 
 	foundABIs, abiErr := archiveABIs(tmpPath)
 	if abiErr != nil {
 		os.Remove(tmpPath)
-		return "", "", fmt.Errorf("invalid APK archive from Google Play: %w", abiErr)
+		return "", "", nil, fmt.Errorf("invalid APK archive from Google Play: %w", abiErr)
 	}
 	if !archiveMatchesABIs(foundABIs, r.Architectures) {
 		os.Remove(tmpPath)
-		return "", "", fmt.Errorf("Google Play release ABI mismatch (wanted %v, found %v)", r.Architectures, abiKeys(foundABIs))
+		return "", "", nil, fmt.Errorf("Google Play release ABI mismatch (wanted %v, found %v)", r.Architectures, abiKeys(foundABIs))
 	}
 
-	if sigErr := a.verifyTrustedInputAPK(ctx, r.PackageName, tmpPath, expectedSigs, log); sigErr != nil {
+	certs, sigErr := a.verifyTrustedInputAPK(ctx, r.PackageName, tmpPath, expectedSigs, log)
+	if sigErr != nil {
 		os.Remove(tmpPath)
-		return "", "", sigErr
+		return "", "", nil, sigErr
 	}
 	fmt.Fprintf(log, "Fetched %s %s from Google Play (versionCode=%d, splits=%d, sha256=%s)\n",
 		r.PackageName, r.Version, targetVC, len(delivery.Splits), sha256Hex)
-	return tmpPath, sha256Hex, nil
+	return tmpPath, sha256Hex, certs, nil
 }
 
 var errGPlayUnauthorized = errors.New("google play unauthorized")
@@ -890,7 +891,7 @@ func decodeGPlayCheckinResponse(buf []byte) (uint64, string) {
 			i += 4
 		case 2:
 			ln, lnN := binary.Uvarint(buf[i:])
-			if lnN <= 0 || i+lnN+int(ln) > len(buf) {
+			if lnN <= 0 || ln > uint64(len(buf)-i-lnN) {
 				return androidID, token
 			}
 			i += lnN
@@ -942,7 +943,7 @@ func decodeGPlayDetails(buf []byte) gplayAppDetails {
 								i += 4
 							case 2:
 								ln, lnN := binary.Uvarint(appDet[i:])
-								if lnN <= 0 || i+lnN+int(ln) > len(appDet) {
+								if lnN <= 0 || ln > uint64(len(appDet)-i-lnN) {
 									return
 								}
 								i += lnN

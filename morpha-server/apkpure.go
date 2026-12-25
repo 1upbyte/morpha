@@ -2,16 +2,17 @@ package main
 
 import (
 	"archive/zip"
-	"bytes"
 	"context"
 	"crypto/sha1"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
@@ -86,8 +87,11 @@ func (a *Service) fetchAPKPureCandidates(ctx context.Context, packageName, versi
 
 func sortAPKPureCandidates(candidates []apkpureCandidate, targetVersionCode int64) {
 	dist := func(vc int64) int64 {
-		if targetVersionCode <= 0 || vc <= 0 {
+		if targetVersionCode <= 0 {
 			return 0
+		}
+		if vc <= 0 {
+			return math.MaxInt64
 		}
 		d := vc - targetVersionCode
 		if d < 0 {
@@ -183,7 +187,7 @@ func decodeAPKPureApp(buf []byte) apkpureCandidate {
 			i += 4
 		case 2:
 			ln, lnN := binary.Uvarint(buf[i:])
-			if lnN <= 0 || i+lnN+int(ln) > len(buf) {
+			if lnN <= 0 || ln > uint64(len(buf)-i-lnN) {
 				return c
 			}
 			i += lnN
@@ -238,7 +242,7 @@ func decodeAPKPureAsset(buf []byte, c *apkpureCandidate) {
 			i += 4
 		case 2:
 			ln, lnN := binary.Uvarint(buf[i:])
-			if lnN <= 0 || i+lnN+int(ln) > len(buf) {
+			if lnN <= 0 || ln > uint64(len(buf)-i-lnN) {
 				return
 			}
 			i += lnN
@@ -285,7 +289,7 @@ func walkProtoBytes(buf []byte, wantField uint64, fn func([]byte)) {
 			i += 4
 		case 2:
 			ln, lnN := binary.Uvarint(buf[i:])
-			if lnN <= 0 || i+lnN+int(ln) > len(buf) {
+			if lnN <= 0 || ln > uint64(len(buf)-i-lnN) {
 				return
 			}
 			i += lnN
@@ -303,47 +307,109 @@ func walkProtoBytes(buf []byte, wantField uint64, fn func([]byte)) {
 // archiveABIs inspects a monolithic APK or split APK archive (.xapk/.apkm) and returns
 // the set of native ABIs present under lib/<abi>/. An empty map means pure-DEX (ABI-independent).
 func archiveABIs(path string) (map[string]bool, error) {
-	r, err := zip.OpenReader(path)
+	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}
-	defer r.Close()
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	r, err := zip.NewReader(f, info.Size())
+	if err != nil {
+		return nil, err
+	}
 	abis := map[string]bool{}
 	collectABIsFromEntries(r.File, abis)
 	if len(abis) > 0 {
 		return abis, nil
 	}
 	// If this is a split archive (.xapk/.apkm), inspect nested *.apk entries for lib/<abi>/.
-	for _, f := range r.File {
-		if !strings.HasSuffix(strings.ToLower(f.Name), ".apk") || f.FileInfo().IsDir() {
+	for _, entry := range r.File {
+		if !strings.HasSuffix(strings.ToLower(entry.Name), ".apk") || entry.FileInfo().IsDir() {
 			continue
 		}
-		// Fast check on split filename (e.g. config.arm64_v8a.apk / split_config.armeabi_v7a.apk)
-		lower := strings.ToLower(filepath.Base(f.Name))
-		for _, abi := range []string{"arm64-v8a", "armeabi-v7a", "x86_64", "x86"} {
-			if strings.Contains(lower, abi) || strings.Contains(lower, strings.ReplaceAll(abi, "-", "_")) {
-				abis[abi] = true
+		if abi := splitFilenameABI(filepath.Base(entry.Name)); abi != "" {
+			abis[abi] = true
+		}
+		if entry.Method == zip.Store {
+			// Zero-copy inspection directly over the outer file (avoids loading 200MB+ base.apk into RAM).
+			off, err := entry.DataOffset()
+			if err != nil {
+				return nil, err
 			}
-		}
-		if f.UncompressedSize64 > 512<<20 {
+			size := int64(entry.UncompressedSize64)
+			if size > 0 && off+size <= info.Size() {
+				sub, err := zip.NewReader(io.NewSectionReader(f, off, size), size)
+				if err != nil {
+					return nil, fmt.Errorf("invalid nested APK %s: %w", filepath.Base(entry.Name), err)
+				}
+				collectABIsFromEntries(sub.File, abis)
+			}
 			continue
 		}
-		rc, err := f.Open()
+		// Deflated nested APK: stream to a bounded temp file instead of buffering in heap RAM.
+		tmp, err := os.CreateTemp("", "morpha-abi-*")
 		if err != nil {
-			continue
+			return nil, err
 		}
-		data, readErr := io.ReadAll(rc)
+		tmpName := tmp.Name()
+		rc, err := entry.Open()
+		if err != nil {
+			tmp.Close()
+			os.Remove(tmpName)
+			return nil, err
+		}
+		const maxNestedAPK = 512 << 20
+		written, copyErr := io.Copy(tmp, io.LimitReader(rc, maxNestedAPK+1))
 		rc.Close()
-		if readErr != nil {
-			continue
+		if copyErr != nil || written > maxNestedAPK {
+			tmp.Close()
+			os.Remove(tmpName)
+			if written > maxNestedAPK {
+				return nil, errors.New("nested APK exceeds size limit")
+			}
+			return nil, copyErr
 		}
-		sub, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
+		sub, err := zip.NewReader(tmp, written)
 		if err != nil {
-			continue
+			tmp.Close()
+			os.Remove(tmpName)
+			return nil, fmt.Errorf("invalid nested APK %s: %w", filepath.Base(entry.Name), err)
 		}
 		collectABIsFromEntries(sub.File, abis)
+		tmp.Close()
+		os.Remove(tmpName)
 	}
 	return abis, nil
+}
+
+func splitFilenameABI(name string) string {
+	lower := strings.ToLower(name)
+	// Check longer/more specific tokens first with boundary delimiters so "x86_64" never matches "x86".
+	tokens := strings.FieldsFunc(strings.TrimSuffix(lower, ".apk"), func(r rune) bool {
+		return r == '.' || r == '-' || r == '/'
+	})
+	for _, tok := range tokens {
+		switch tok {
+		case "arm64_v8a":
+			return "arm64-v8a"
+		case "armeabi_v7a":
+			return "armeabi-v7a"
+		case "x86_64":
+			return "x86_64"
+		case "x86":
+			return "x86"
+		}
+	}
+	if strings.Contains(lower, "arm64-v8a") {
+		return "arm64-v8a"
+	}
+	if strings.Contains(lower, "armeabi-v7a") {
+		return "armeabi-v7a"
+	}
+	return ""
 }
 
 func collectABIsFromEntries(files []*zip.File, abis map[string]bool) {
@@ -385,7 +451,7 @@ func (a *Service) resolveAndCacheAPK(ctx context.Context, r BuildRequest, log io
 			return "", "", err
 		}
 		if len(expectedSigs) > 0 {
-			if err = a.verifyTrustedInputAPK(ctx, r.PackageName, path, expectedSigs, log); err != nil {
+			if _, err = a.verifyTrustedInputAPK(ctx, r.PackageName, path, expectedSigs, log); err != nil {
 				return "", "", err
 			}
 		}
@@ -406,13 +472,25 @@ func (a *Service) resolveAndCacheAPK(ctx context.Context, r BuildRequest, log io
 	defer unlock()
 
 	path := filepath.Join(a.c.DataDir, "cache", key)
-	var digest string
-	err := a.s.db.QueryRowContext(ctx, `SELECT digest FROM cache WHERE key=?`, key).Scan(&digest)
+	var digest, cachedCertsJSON string
+	err := a.s.db.QueryRowContext(ctx, `SELECT digest,certs FROM cache WHERE key=?`, key).Scan(&digest, &cachedCertsJSON)
 	if err == nil {
 		actual, _, readErr := fileDigest(path)
 		if readErr == nil && actual == digest {
-			if err = a.verifyTrustedInputAPK(ctx, r.PackageName, path, expectedSigs, log); err != nil {
-				return "", "", err
+			var cachedCerts []string
+			if cachedCertsJSON != "" {
+				_ = json.Unmarshal([]byte(cachedCertsJSON), &cachedCerts)
+			}
+			if len(cachedCerts) > 0 {
+				if err = a.verifyCertList(ctx, r.PackageName, cachedCerts, expectedSigs, log); err != nil {
+					return "", "", err
+				}
+			} else if certs, verErr := a.verifyTrustedInputAPK(ctx, r.PackageName, path, expectedSigs, log); verErr != nil {
+				return "", "", verErr
+			} else if len(certs) > 0 {
+				if b, mErr := json.Marshal(certs); mErr == nil {
+					_, _ = a.s.db.ExecContext(ctx, `UPDATE cache SET certs=? WHERE key=?`, string(b), key)
+				}
 			}
 			_, err = a.s.db.ExecContext(ctx, `UPDATE cache SET last_used_at=? WHERE key=?`, time.Now().Unix(), key)
 			return path, digest, err
@@ -423,14 +501,20 @@ func (a *Service) resolveAndCacheAPK(ctx context.Context, r BuildRequest, log io
 
 	fmt.Fprintf(log, "Resolving stock APK for %s %s...\n", r.PackageName, r.Version)
 	if a.c.gplayEnabled() {
-		tmpPath, sha256Hex, gpErr := a.fetchFromGooglePlay(ctx, r, expectedSigs, log)
+		tmpPath, sha256Hex, certs, gpErr := a.fetchFromGooglePlay(ctx, r, expectedSigs, log)
 		if gpErr == nil {
 			if err = os.Rename(tmpPath, path); err != nil {
 				os.Remove(tmpPath)
 				return "", "", err
 			}
+			certsJSON := ""
+			if len(certs) > 0 {
+				if b, mErr := json.Marshal(certs); mErr == nil {
+					certsJSON = string(b)
+				}
+			}
 			now := time.Now().Unix()
-			_, err = a.s.db.ExecContext(ctx, `INSERT INTO cache(key,family,version,digest,created_at,last_used_at) VALUES(?,?,?,?,?,?) ON CONFLICT(key) DO UPDATE SET digest=excluded.digest,last_used_at=excluded.last_used_at`, key, family, r.Version, sha256Hex, time.Now().UnixNano(), now)
+			_, err = a.s.db.ExecContext(ctx, `INSERT INTO cache(key,family,version,digest,certs,created_at,last_used_at) VALUES(?,?,?,?,?,?,?) ON CONFLICT(key) DO UPDATE SET digest=excluded.digest,certs=excluded.certs,last_used_at=excluded.last_used_at`, key, family, r.Version, sha256Hex, certsJSON, time.Now().UnixNano(), now)
 			if err != nil {
 				os.Remove(path)
 				return "", "", err
@@ -449,18 +533,23 @@ func (a *Service) resolveAndCacheAPK(ctx context.Context, r BuildRequest, log io
 		return "", "", err
 	}
 
-	const maxAttempts = 8
+	const maxAttempts = 12
 	var lastErr error
 	attempts := 0
-	abiMismatchVersionCodes := map[int64]bool{}
+	// Deduplicate by SHA-1 only — never by versionCode, because APKPure serves both
+	// arm64-v8a and armeabi-v7a XAPKs sharing the exact same versionCode.
+	triedSHA1 := map[string]bool{}
 	for _, cand := range candidates {
-		if cand.VersionCode > 0 && abiMismatchVersionCodes[cand.VersionCode] {
+		if cand.AssetSHA1 != "" && triedSHA1[cand.AssetSHA1] {
 			continue
 		}
 		if attempts >= maxAttempts {
 			break
 		}
 		attempts++
+		if cand.AssetSHA1 != "" {
+			triedSHA1[cand.AssetSHA1] = true
+		}
 		fmt.Fprintf(log, "Trying APKPure candidate versionCode=%d (%s)...\n", cand.VersionCode, cand.AssetType)
 		tmpPath, sha256Hex, dlErr := a.downloadCandidate(ctx, cand, r.APK.SHA256)
 		if dlErr != nil {
@@ -477,15 +566,13 @@ func (a *Service) resolveAndCacheAPK(ctx context.Context, r BuildRequest, log io
 		}
 		if !archiveMatchesABIs(foundABIs, r.Architectures) {
 			os.Remove(tmpPath)
-			if cand.VersionCode > 0 {
-				abiMismatchVersionCodes[cand.VersionCode] = true
-			}
 			fmt.Fprintf(log, "Skipping versionCode=%d: ABI mismatch (wanted %v, found %v)\n", cand.VersionCode, r.Architectures, abiKeys(foundABIs))
 			lastErr = fmt.Errorf("no APKPure release for %s %s matches requested architecture %v", r.PackageName, r.Version, r.Architectures)
 			continue
 		}
 
-		if sigErr := a.verifyTrustedInputAPK(ctx, r.PackageName, tmpPath, expectedSigs, log); sigErr != nil {
+		certs, sigErr := a.verifyTrustedInputAPK(ctx, r.PackageName, tmpPath, expectedSigs, log)
+		if sigErr != nil {
 			os.Remove(tmpPath)
 			return "", "", sigErr
 		}
@@ -494,8 +581,14 @@ func (a *Service) resolveAndCacheAPK(ctx context.Context, r BuildRequest, log io
 			os.Remove(tmpPath)
 			return "", "", err
 		}
+		certsJSON := ""
+		if len(certs) > 0 {
+			if b, mErr := json.Marshal(certs); mErr == nil {
+				certsJSON = string(b)
+			}
+		}
 		now := time.Now().Unix()
-		_, err = a.s.db.ExecContext(ctx, `INSERT INTO cache(key,family,version,digest,created_at,last_used_at) VALUES(?,?,?,?,?,?) ON CONFLICT(key) DO UPDATE SET digest=excluded.digest,last_used_at=excluded.last_used_at`, key, family, r.Version, sha256Hex, time.Now().UnixNano(), now)
+		_, err = a.s.db.ExecContext(ctx, `INSERT INTO cache(key,family,version,digest,certs,created_at,last_used_at) VALUES(?,?,?,?,?,?,?) ON CONFLICT(key) DO UPDATE SET digest=excluded.digest,certs=excluded.certs,last_used_at=excluded.last_used_at`, key, family, r.Version, sha256Hex, certsJSON, time.Now().UnixNano(), now)
 		if err != nil {
 			os.Remove(path)
 			return "", "", err
@@ -544,6 +637,9 @@ func (a *Service) downloadCandidate(ctx context.Context, cand apkpureCandidate, 
 	if n == 0 {
 		return "", "", errors.New("downloaded APK is empty")
 	}
+	if cand.AssetSize > 0 && n != cand.AssetSize {
+		return "", "", fmt.Errorf("downloaded APK size (%d) does not match APKPure metadata (%d)", n, cand.AssetSize)
+	}
 	gotSHA1 := hex.EncodeToString(h1.Sum(nil))
 	if len(cand.AssetSHA1) == 40 && gotSHA1 != cand.AssetSHA1 {
 		return "", "", errors.New("downloaded APK SHA-1 does not match APKPure metadata")
@@ -576,14 +672,14 @@ func (a *Service) expectedSignaturesFor(r BuildRequest) []string {
 
 var errStockSignatureMismatch = errors.New("stock APK signature mismatch")
 
-func (a *Service) verifyTrustedInputAPK(ctx context.Context, pkg, path string, expectedSigs []string, log io.Writer) error {
+func (a *Service) verifyTrustedInputAPK(ctx context.Context, pkg, path string, expectedSigs []string, log io.Writer) ([]string, error) {
 	rawCerts, err := a.engine.VerifyInputAPK(ctx, path)
 	if err != nil {
-		return fmt.Errorf("%w: %v", errStockSignatureMismatch, err)
+		return nil, fmt.Errorf("%w: %v", errStockSignatureMismatch, err)
 	}
 	if len(rawCerts) == 0 {
 		// Fake/mock engine in unit tests that does not implement APK verification.
-		return nil
+		return nil, nil
 	}
 	certs := make([]string, 0, len(rawCerts))
 	for _, c := range rawCerts {
@@ -592,8 +688,15 @@ func (a *Service) verifyTrustedInputAPK(ctx context.Context, pkg, path string, e
 		}
 	}
 	if len(certs) == 0 {
-		return nil
+		return nil, nil
 	}
+	if err := a.verifyCertList(ctx, pkg, certs, expectedSigs, log); err != nil {
+		return nil, err
+	}
+	return certs, nil
+}
+
+func (a *Service) verifyCertList(ctx context.Context, pkg string, certs, expectedSigs []string, log io.Writer) error {
 	if len(expectedSigs) > 0 {
 		matchedCert := ""
 		for _, cert := range certs {
