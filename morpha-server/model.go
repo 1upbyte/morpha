@@ -31,6 +31,7 @@ type BuildRequest struct {
 	PackageName        string   `json:"package_name"`
 	Version            string   `json:"version"`
 	VersionCode        int64    `json:"version_code,omitempty"`
+	FallbackVersions   []string `json:"fallback_versions,omitempty"`
 	APK                Input    `json:"apk,omitzero"`
 	Bundles            []Bundle `json:"patch_bundles"`
 	Architectures      []string `json:"architectures,omitempty"`
@@ -47,6 +48,30 @@ func (r *BuildRequest) normalize() error {
 	}
 	if r.VersionCode < 0 {
 		return errors.New("version_code must be non-negative")
+	}
+	if len(r.FallbackVersions) > 16 {
+		return errors.New("too many fallback_versions")
+	}
+	if len(r.FallbackVersions) == 0 {
+		r.FallbackVersions = nil
+	} else {
+		seenVer := map[string]bool{r.Version: true}
+		cleanFallbacks := make([]string, 0, len(r.FallbackVersions))
+		for _, v := range r.FallbackVersions {
+			v = strings.TrimSpace(v)
+			if v == "" || len(v) > 128 {
+				return errors.New("fallback_versions must contain non-empty version strings")
+			}
+			if !seenVer[v] {
+				seenVer[v] = true
+				cleanFallbacks = append(cleanFallbacks, v)
+			}
+		}
+		if len(cleanFallbacks) == 0 {
+			r.FallbackVersions = nil
+		} else {
+			r.FallbackVersions = cleanFallbacks
+		}
 	}
 	if len(r.Bundles) == 0 || len(r.Bundles) > 16 {
 		return errors.New("1-16 patch_bundles are required")
@@ -154,7 +179,7 @@ func randomID() string {
 }
 
 func (r BuildRequest) family() string {
-	r.Version, r.VersionCode, r.APK, r.ExpectedSignatures = "", 0, Input{}, nil
+	r.Version, r.VersionCode, r.FallbackVersions, r.APK, r.ExpectedSignatures = "", 0, nil, Input{}, nil
 	r.Bundles = append([]Bundle(nil), r.Bundles...)
 	for i := range r.Bundles {
 		r.Bundles[i].Version = ""

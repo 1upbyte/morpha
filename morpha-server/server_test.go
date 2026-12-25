@@ -1010,7 +1010,7 @@ func TestAPKPureFetchABISelectionAndSignatureVerification(t *testing.T) {
 		t.Fatal(err)
 	}
 	var logBuf bytes.Buffer
-	path, digest, err := svc.resolveAndCacheAPK(context.Background(), req, &logBuf)
+	path, digest, _, err := svc.resolveAndCacheAPK(context.Background(), req, &logBuf)
 	if err != nil {
 		t.Fatalf("expected arm64 fetch to succeed: %v\nlog:\n%s", err, logBuf.String())
 	}
@@ -1027,20 +1027,20 @@ func TestAPKPureFetchABISelectionAndSignatureVerification(t *testing.T) {
 	// Wrong expected signature must be rejected.
 	reqBadSig := req
 	reqBadSig.ExpectedSignatures = []string{badCert}
-	if _, _, err := svc.resolveAndCacheAPK(context.Background(), reqBadSig, &bytes.Buffer{}); err == nil || !strings.Contains(err.Error(), "does not match expected upstream signature") {
+	if _, _, _, err := svc.resolveAndCacheAPK(context.Background(), reqBadSig, &bytes.Buffer{}); err == nil || !strings.Contains(err.Error(), "does not match expected upstream signature") {
 		t.Fatalf("expected signature mismatch rejection, got: %v", err)
 	}
 
 	// TOFU pinning when ExpectedSignatures is empty: first fetch pins goodCert, later uncached fetch with different cert fails.
 	reqTofu := req
 	reqTofu.ExpectedSignatures = nil
-	if _, _, err := svc.resolveAndCacheAPK(context.Background(), reqTofu, &bytes.Buffer{}); err != nil {
+	if _, _, _, err := svc.resolveAndCacheAPK(context.Background(), reqTofu, &bytes.Buffer{}); err != nil {
 		t.Fatalf("TOFU first pin failed: %v", err)
 	}
 	e.inputCert = badCert
 	reqTofuNew := reqTofu
 	reqTofuNew.VersionCode = 101 // distinct cache key simulates a newly fetched release
-	if _, _, err := svc.resolveAndCacheAPK(context.Background(), reqTofuNew, &bytes.Buffer{}); err == nil || !strings.Contains(err.Error(), "previously pinned certificate") {
+	if _, _, _, err := svc.resolveAndCacheAPK(context.Background(), reqTofuNew, &bytes.Buffer{}); err == nil || !strings.Contains(err.Error(), "previously pinned certificate") {
 		t.Fatalf("expected TOFU mismatch rejection, got: %v", err)
 	}
 }
@@ -1229,7 +1229,7 @@ func TestHybridGPlayPrimaryAndAPKPureFallback(t *testing.T) {
 		Architectures:      []string{"arm64-v8a"},
 		ExpectedSignatures: []string{goodCert},
 	}
-	path, _, err := svc.resolveAndCacheAPK(context.Background(), req, &logBuf)
+	path, _, _, err := svc.resolveAndCacheAPK(context.Background(), req, &logBuf)
 	if err != nil {
 		t.Fatalf("expected GPlay primary fetch to succeed: %v\nlog:\n%s", err, logBuf.String())
 	}
@@ -1251,7 +1251,7 @@ func TestHybridGPlayPrimaryAndAPKPureFallback(t *testing.T) {
 		Architectures:      []string{"arm64-v8a"},
 		ExpectedSignatures: []string{goodCert},
 	}
-	fallbackPath, fallbackDigest, err := svc.resolveAndCacheAPK(context.Background(), reqOlder, &logBuf)
+	fallbackPath, fallbackDigest, _, err := svc.resolveAndCacheAPK(context.Background(), reqOlder, &logBuf)
 	if err != nil {
 		t.Fatalf("expected APKPure fallback to succeed: %v\nlog:\n%s", err, logBuf.String())
 	}
@@ -1274,7 +1274,7 @@ func TestHybridGPlayPrimaryAndAPKPureFallback(t *testing.T) {
 		ExpectedSignatures: []string{badCert},
 	}
 	logBuf.Reset()
-	if _, _, err := svc.resolveAndCacheAPK(context.Background(), reqBadSig, &logBuf); err == nil || !errors.Is(err, errStockSignatureMismatch) {
+	if _, _, _, err := svc.resolveAndCacheAPK(context.Background(), reqBadSig, &logBuf); err == nil || !errors.Is(err, errStockSignatureMismatch) {
 		t.Fatalf("expected hard signature mismatch error without fallback, got: %v\nlog:\n%s", err, logBuf.String())
 	}
 	if strings.Contains(logBuf.String(), "falling back to APKPure") {
@@ -1348,9 +1348,12 @@ func TestAPKPureSameVersionCodeABIsAndCacheCertReuseAndOmitEmptyAPK(t *testing.T
 		ExpectedSignatures: []string{goodCert},
 	}
 	var logBuf bytes.Buffer
-	_, digest, err := svc.resolveAndCacheAPK(context.Background(), req, &logBuf)
+	_, digest, resolvedVer, err := svc.resolveAndCacheAPK(context.Background(), req, &logBuf)
 	if err != nil {
 		t.Fatalf("expected same-versionCode arm64 fallback to succeed: %v\nlog:\n%s", err, logBuf.String())
+	}
+	if resolvedVer != "21.51.370" {
+		t.Fatalf("expected resolvedVer=21.51.370, got %q", resolvedVer)
 	}
 	if digest != hashBytes(arm64) {
 		t.Fatalf("expected arm64 digest, got %s", digest)
@@ -1360,11 +1363,28 @@ func TestAPKPureSameVersionCodeABIsAndCacheCertReuseAndOmitEmptyAPK(t *testing.T
 	}
 
 	// Second call hits cache and must reuse cached certs without invoking apksigner again.
-	if _, _, err := svc.resolveAndCacheAPK(context.Background(), req, &bytes.Buffer{}); err != nil {
+	if _, _, _, err := svc.resolveAndCacheAPK(context.Background(), req, &bytes.Buffer{}); err != nil {
 		t.Fatalf("cached fetch failed: %v", err)
 	}
 	if verifyCalls.Load() != 1 {
 		t.Fatalf("expected cache hit to reuse cached cert list without calling VerifyInputAPK again, got %d calls", verifyCalls.Load())
+	}
+
+	// 4. FallbackVersions: when primary version is missing from APKPure, automatically resolves next compatible version.
+	reqFallback := BuildRequest{
+		PackageName:        "com.google.android.youtube",
+		Version:            "21.99.999",
+		FallbackVersions:   []string{"21.51.370"},
+		Architectures:      []string{"arm64-v8a"},
+		ExpectedSignatures: []string{goodCert},
+	}
+	logBuf.Reset()
+	_, fbDigest, fbVer, err := svc.resolveAndCacheAPK(context.Background(), reqFallback, &logBuf)
+	if err != nil || fbVer != "21.51.370" || fbDigest != hashBytes(arm64) {
+		t.Fatalf("expected fallback_versions to resolve 21.51.370, got ver=%q digest=%s err=%v\nlog:\n%s", fbVer, fbDigest, err, logBuf.String())
+	}
+	if !strings.Contains(logBuf.String(), "trying compatible fallback version 21.51.370") {
+		t.Fatalf("expected fallback log entry, got:\n%s", logBuf.String())
 	}
 }
 

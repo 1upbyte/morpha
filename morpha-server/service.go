@@ -312,11 +312,16 @@ func (a *Service) build(ctx context.Context, j Job) {
 		if err = a.s.stage(j.ID, "downloading_apk"); err != nil {
 			return err
 		}
-		path, digest, err := a.resolveAndCacheAPK(dlCtx, j.Request, log)
+		path, digest, resolvedVersion, err := a.resolveAndCacheAPK(dlCtx, j.Request, log)
 		if err != nil {
 			fmt.Fprintf(log, "\nBuild failed: %v\n", err)
 			_ = logFile.Sync()
 			return err
+		}
+		effectiveReq := j.Request
+		effectiveReq.Version = resolvedVersion
+		if resolvedVersion != j.Request.Version {
+			effectiveReq.VersionCode = 0
 		}
 		inputName := "input.apk"
 		if isSplitAPKArchive(path) {
@@ -327,7 +332,7 @@ func (a *Service) build(ctx context.Context, j Job) {
 			_ = logFile.Sync()
 			return err
 		}
-		inputs := []InputRecord{{Source: j.Request.PackageName, Version: j.Request.Version, SHA256: digest}}
+		inputs := []InputRecord{{Source: j.Request.PackageName, Version: resolvedVersion, SHA256: digest}}
 		if err = a.s.stage(j.ID, "downloading_patches"); err != nil {
 			return err
 		}
@@ -351,14 +356,14 @@ func (a *Service) build(ctx context.Context, j Job) {
 		if err = a.s.stage(j.ID, "patching"); err != nil {
 			return err
 		}
-		report, err := a.engine.Patch(buildCtx, work, j.Request, log)
+		report, err := a.engine.Patch(buildCtx, work, effectiveReq, log)
 		if err != nil {
 			if errors.Is(buildCtx.Err(), context.DeadlineExceeded) {
 				return errors.New("build exceeded its configured execution time")
 			}
 			return err
 		}
-		if err = validateReport(j.Request, report); err != nil {
+		if err = validateReport(effectiveReq, report); err != nil {
 			return err
 		}
 		// Copy after the worker exits, rejecting links and device files. The signer

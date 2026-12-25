@@ -35,9 +35,9 @@ type apkpureCandidate struct {
 	AssetSize   int64
 }
 
-// fetchAPKPureCandidates queries APKPure's mobile app_version protobuf endpoint
-// and returns all candidates matching packageName and versionName.
-func (a *Service) fetchAPKPureCandidates(ctx context.Context, packageName, versionName string, versionCode int64, abis []string) ([]apkpureCandidate, error) {
+// fetchAPKPurePayload queries APKPure's mobile app_version protobuf endpoint once
+// for packageName, optionally retrying with all ABIs if a narrow ABI header returned empty.
+func (a *Service) fetchAPKPurePayload(ctx context.Context, packageName string, abis []string) ([]byte, error) {
 	base := a.c.APKPureURL
 	if base == "" {
 		base = defaultAPKPureURL
@@ -77,7 +77,23 @@ func (a *Service) fetchAPKPureCandidates(ctx context.Context, packageName, versi
 	if err != nil {
 		return nil, errors.New("failed reading APKPure response")
 	}
+	return body, nil
+}
+
+// fetchAPKPureCandidates queries APKPure's mobile app_version protobuf endpoint
+// and returns all candidates matching packageName and versionName.
+func (a *Service) fetchAPKPureCandidates(ctx context.Context, packageName, versionName string, versionCode int64, abis []string) ([]apkpureCandidate, error) {
+	body, err := a.fetchAPKPurePayload(ctx, packageName, abis)
+	if err != nil {
+		return nil, err
+	}
 	candidates := parseAPKPureVersions(body, packageName, versionName)
+	if len(candidates) == 0 && len(abis) > 0 {
+		// APKPure's x-abis header sometimes hides universal APKs that contain the requested ABI.
+		if wideBody, wideErr := a.fetchAPKPurePayload(ctx, packageName, nil); wideErr == nil {
+			candidates = parseAPKPureVersions(wideBody, packageName, versionName)
+		}
+	}
 	if len(candidates) == 0 {
 		return nil, fmt.Errorf("no APKPure release found for %s version %s", packageName, versionName)
 	}
@@ -442,22 +458,70 @@ func archiveMatchesABIs(found map[string]bool, wanted []string) bool {
 }
 
 // resolveAndCacheAPK downloads the stock APK either from an explicit request URL
-// or automatically from APKPure, verifying requested ABIs and upstream signing certs.
-func (a *Service) resolveAndCacheAPK(ctx context.Context, r BuildRequest, log io.Writer) (string, string, error) {
+// or automatically from Google Play / APKPure (trying compatible fallback_versions when
+// the primary version is unavailable), verifying requested ABIs and upstream signing certs.
+// Returns (cachedPath, sha256, resolvedVersion, error).
+func (a *Service) resolveAndCacheAPK(ctx context.Context, r BuildRequest, log io.Writer) (string, string, string, error) {
 	expectedSigs := a.expectedSignaturesFor(r)
 	if r.APK.URL != "" {
 		path, digest, err := a.cached(ctx, r.APK, "apk:"+r.PackageName, r.Version)
 		if err != nil {
-			return "", "", err
+			return "", "", "", err
 		}
 		if len(expectedSigs) > 0 {
 			if _, err = a.verifyTrustedInputAPK(ctx, r.PackageName, path, expectedSigs, log); err != nil {
-				return "", "", err
+				return "", "", "", err
 			}
 		}
-		return path, digest, nil
+		return path, digest, r.Version, nil
 	}
 
+	versionsToTry := make([]string, 0, 1+len(r.FallbackVersions))
+	versionsToTry = append(versionsToTry, r.Version)
+	versionsToTry = append(versionsToTry, r.FallbackVersions...)
+
+	var apkpurePayload []byte
+	var apkpureWidePayload []byte
+	apkpureFetched := false
+	apkpureWideFetched := false
+	var apkpureFetchErr error
+
+	var firstErr error
+	for idx, ver := range versionsToTry {
+		attemptReq := r
+		attemptReq.Version = ver
+		if idx > 0 {
+			attemptReq.VersionCode = 0
+			fmt.Fprintf(log, "Version %s unavailable; trying compatible fallback version %s...\n", r.Version, ver)
+		}
+		path, digest, err := a.resolveSingleVersionAPK(
+			ctx, attemptReq, expectedSigs, log,
+			&apkpurePayload, &apkpureFetched, &apkpureWidePayload, &apkpureWideFetched, &apkpureFetchErr,
+		)
+		if err == nil {
+			return path, digest, ver, nil
+		}
+		if errors.Is(err, errStockSignatureMismatch) {
+			return "", "", "", err
+		}
+		if firstErr == nil {
+			firstErr = err
+		}
+	}
+	return "", "", "", firstErr
+}
+
+func (a *Service) resolveSingleVersionAPK(
+	ctx context.Context,
+	r BuildRequest,
+	expectedSigs []string,
+	log io.Writer,
+	apkpurePayload *[]byte,
+	apkpureFetched *bool,
+	apkpureWidePayload *[]byte,
+	apkpureWideFetched *bool,
+	apkpureFetchErr *error,
+) (string, string, error) {
 	family := "apk:" + r.PackageName
 	key := hashJSON(struct {
 		Source        string
@@ -528,10 +592,29 @@ func (a *Service) resolveAndCacheAPK(ctx context.Context, r BuildRequest, log io
 	}
 
 	fmt.Fprintf(log, "Resolving %s %s from APKPure...\n", r.PackageName, r.Version)
-	candidates, err := a.fetchAPKPureCandidates(ctx, r.PackageName, r.Version, r.VersionCode, r.Architectures)
-	if err != nil {
-		return "", "", err
+	if !*apkpureFetched {
+		*apkpurePayload, *apkpureFetchErr = a.fetchAPKPurePayload(ctx, r.PackageName, r.Architectures)
+		*apkpureFetched = true
 	}
+	if *apkpureFetchErr != nil {
+		return "", "", *apkpureFetchErr
+	}
+	candidates := parseAPKPureVersions(*apkpurePayload, r.PackageName, r.Version)
+	if len(candidates) == 0 && len(r.Architectures) > 0 {
+		if !*apkpureWideFetched {
+			if wide, wideErr := a.fetchAPKPurePayload(ctx, r.PackageName, nil); wideErr == nil {
+				*apkpureWidePayload = wide
+			}
+			*apkpureWideFetched = true
+		}
+		if len(*apkpureWidePayload) > 0 {
+			candidates = parseAPKPureVersions(*apkpureWidePayload, r.PackageName, r.Version)
+		}
+	}
+	if len(candidates) == 0 {
+		return "", "", fmt.Errorf("no APKPure release found for %s version %s", r.PackageName, r.Version)
+	}
+	sortAPKPureCandidates(candidates, r.VersionCode)
 
 	const maxAttempts = 12
 	var lastErr error
