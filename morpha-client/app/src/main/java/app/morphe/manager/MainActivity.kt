@@ -542,7 +542,7 @@ private fun MorpheManager(vm: MainViewModel) {
                     homeViewModel.apps.triggerSwipeGestureHint()
                 }
             ),
-            targetStep(R.string.home_other_apps_action, R.string.onboarding_other_apps_desc, MainPage.APPS, TourTarget.OTHER_APPS),
+            targetStep(R.string.remote_builds_title, R.string.onboarding_other_apps_desc, MainPage.APPS, TourTarget.OTHER_APPS),
             StepDef(
                 R.string.sources_management_title, R.string.onboarding_sources_desc,
                 getBounds = { onboardingState.navigationBounds[MainPage.SOURCES] },

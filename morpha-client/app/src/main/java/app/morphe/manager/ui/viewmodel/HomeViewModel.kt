@@ -478,15 +478,7 @@ class HomeViewModel(
      * Otherwise, waits until [installedAppsLoading] is false before handing it to the patch flow.
      */
     private suspend fun handleExternalApkUri(uri: Uri) {
-        if (!prefs.useExpertMode.get()) {
-            messages.show(R.string.home_external_apk_expert_mode_required)
-            return
-        }
-        // Wait for patches to be ready, capped in case the sources never answer
-        withTimeoutOrNull(30.seconds) {
-            snapshotFlow { installedAppsLoading }.first { !it }
-        }
-        patchFlow.handleApkSelection(uri)
+        messages.show("Morpha builds apps remotely via morpha-server. Pick the app from the Apps list instead.")
     }
 
     override fun onCleared() {

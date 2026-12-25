@@ -230,6 +230,7 @@ fun PatchingSuccess(
     warningCount: Int? = null,
     onReportClick: () -> Unit = {},
     foreignFormFactor: FormFactor? = null,
+    signingMismatchNotice: String? = null,
     onConfigureAppLinks: (() -> Unit)? = null,
     onHomeClick: () -> Unit,
     onSaveClick: () -> Unit,
@@ -252,6 +253,11 @@ fun PatchingSuccess(
                 text = foreignMark?.let { stringResource(R.string.patcher_built_for_other_device, stringResource(it.label)) },
                 tone = SemanticTone.Warning,
                 icon = foreignMark?.icon ?: MaterialSymbols.Rounded.Warning
+            )
+            ResultNotice(
+                text = signingMismatchNotice.takeIf { installState is InstallState.Ready },
+                tone = SemanticTone.Warning,
+                icon = MaterialSymbols.Rounded.Warning
             )
             ResultNotice(
                 text = (installState as? InstallState.Error)?.message,

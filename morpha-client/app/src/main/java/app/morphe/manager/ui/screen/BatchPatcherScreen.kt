@@ -1093,13 +1093,6 @@ private fun BatchItemCard(
                             vertical = Defaults.SpaceMedium
                         )
                     ) {
-                        val selectApkLabel = stringResource(R.string.remote_batch_set_url)
-                        ActionPillButton(
-                            onClick = onSelectApk,
-                            icon = MaterialSymbols.Rounded.Link,
-                            contentDescription = selectApkLabel
-                        )
-
                         if (onChooseTarget != null) {
                             val targetLabel = stringResource(R.string.root_pre_patch_installer_title)
                             ActionPillButton(

@@ -778,7 +778,7 @@ Uninstalling will permanently erase all app data"</string>
     <string name="patcher_notification_title">Patching in progress…</string>
     <string name="patcher_notification_text">Tap to return to the patcher</string>
     <string name="patcher_stop_title">Stop patching?</string>
-    <string name="patcher_stop_discards">The progress so far is discarded and nothing is installed</string>
+    <string name="patcher_stop_discards">This stops watching locally. The build continues on morpha-server and can be installed later from Remote builds.</string>
     <!-- Keeps the run going, the way out of a dialog that asks whether to stop it -->
     <string name="patcher_keep_patching">Keep patching</string>
 
@@ -1795,7 +1795,7 @@ Details: %2$s"</string>
     <!-- %1$s = current step number, %2$s = total number of steps (e.g. "3 of 13") -->
     <string name="onboarding_step_of">%1$s of %2$s</string>
     <string name="onboarding_sources_desc">Manage your patch sources. Each source provides patches that can be applied to your apps</string>
-    <string name="onboarding_other_apps_desc">Patch an app that is not on the list, from an APK file or an app installed on your device</string>
+    <string name="onboarding_other_apps_desc">View running, completed, and failed builds on morpha-server, inspect logs, or install finished APKs</string>
     <string name="onboarding_add_source_desc">Add a patch source from a link or a patch bundle file</string>
     <string name="onboarding_signing_key_desc">Back up the key that signs your patched apps. Without it, they can only be updated after uninstalling them</string>
     <string name="onboarding_swipe_title">Swipe gestures</string>
@@ -1817,7 +1817,7 @@ Details: %2$s"</string>
     <string name="tour_prompt_confirm">Show me around</string>
     <string name="onboarding_restart_title">Feature tour</string>
     <string name="onboarding_restart_desc">A guided tour of key features</string>
-    <string name="remote_batch_set_url" translatable="false">Set APK URL</string>
-    <string name="remote_batch_needs_url" translatable="false">Add a public APK URL to include this app in the batch.</string>
-    <string name="remote_batch_url_needed" translatable="false">URL needed</string>
+    <string name="remote_batch_set_url" translatable="false">Select version</string>
+    <string name="remote_batch_needs_url" translatable="false">No compatible app version is declared by the selected patch sources.</string>
+    <string name="remote_batch_url_needed" translatable="false">Version unavailable</string>
 </resources>

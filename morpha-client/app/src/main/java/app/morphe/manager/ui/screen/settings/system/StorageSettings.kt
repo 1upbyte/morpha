@@ -238,7 +238,6 @@ private fun SavedApksSection(
     onOpen: (ApkManagementType) -> Unit
 ) {
     val context = LocalContext.current
-    val saveOriginalApks by viewModel.prefs.saveOriginalApks.getAsState()
     val savePatchedApks by viewModel.prefs.savePatchedApks.getAsState()
     // Nothing has been read until the first reading lands, and a real one always has room free
     val loading = stats == StorageStats.Empty
@@ -247,17 +246,6 @@ private fun SavedApksSection(
         title = stringResource(R.string.settings_system_storage_saved_apks),
         icon = MaterialSymbols.Rounded.Inventory_2
     ) {
-        SavedApksGroup(
-            icon = MaterialSymbols.Rounded.File_download,
-            accentColor = StorageColors.OriginalApks,
-            saveTitle = stringResource(R.string.settings_system_save_original_apks_title),
-            saveDescription = stringResource(R.string.settings_system_save_original_apks_description),
-            save = saveOriginalApks,
-            onToggleSave = { viewModel.setSaveOriginalApks(!saveOriginalApks) },
-            title = stringResource(R.string.settings_system_original_apks_title),
-            size = context.formatBytes(stats.originalApksBytes).takeUnless { loading },
-            onOpen = { onOpen(ApkManagementType.ORIGINAL) }
-        )
         SavedApksGroup(
             icon = MaterialSymbols.Rounded.Apps,
             accentColor = StorageColors.PatchedApks,

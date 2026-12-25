@@ -548,21 +548,6 @@ fun DialogHostScope.InstalledAppInfoDialog(
                 )
             }
         }
-
-        if (!viewModel.hasOriginalApk) {
-            item(key = "no_saved_apk") {
-                StaggeredItem(entered = entered.value, index = 4) {
-                    Footnote(
-                        text = stringResource(R.string.home_app_info_no_saved_apk),
-                        tone = SemanticTone.Warning,
-                        icon = MaterialSymbols.Rounded.Info,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(top = Defaults.SpaceMedium)
-                    )
-                }
-            }
-        }
     }
 
     // The first page holds the items it is handed, and the applied patches or web links open in its place

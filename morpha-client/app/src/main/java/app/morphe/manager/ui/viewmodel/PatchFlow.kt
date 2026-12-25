@@ -1064,11 +1064,16 @@ class PatchFlow(
             messages.show(R.string.home_invalid_apk_io_error)
             return
         }
-        session = sessionFor(run.selectedApp.packageName, run.targetPackageName)
+        val appForRepatch = when (val selected = run.selectedApp) {
+            // Clear existingJobId so changing patches after a failed/reconnected run submits a new job.
+            is SelectedApp.Remote -> selected.copy(existingJobId = null)
+            else -> selected
+        }
+        session = sessionFor(appForRepatch.packageName, run.targetPackageName)
         usingMountInstall = run.useMount
         scope.launch {
             startPatchingWithApp(
-                run.selectedApp,
+                appForRepatch,
                 run.allowIncompatible,
                 picked = run.takeIf { it.selectedByHand }?.let { PickedConfiguration(it.selectedPatches, it.options) }
             )

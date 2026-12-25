@@ -302,9 +302,6 @@ private fun OriginalApkItems(
     val context = LocalContext.current
     val isTV = remember { context.isAndroidTv() }
     val useCustomFilePicker by settingsViewModel.prefs.useCustomFilePicker.getAsState()
-    val trustedApkDownloadHelpers by settingsViewModel.prefs.trustedApkDownloadHelpers.getAsState()
-    // Keeps the entry hidden until a helper is installed, so it never advertises a third-party app
-    val apkDownloadHelpers = rememberApkDownloadHelpers(settingsViewModel)
 
     // TV always uses the custom picker regardless of this toggle, so hide it to avoid confusion
     if (!isTV) {
@@ -315,19 +312,6 @@ private fun OriginalApkItems(
             title = stringResource(R.string.settings_system_custom_file_picker),
             subtitle = stringResource(R.string.settings_system_custom_file_picker_description),
             modifier = Modifier.tourTarget(TourTarget.FILE_PICKER, tour)
-        )
-    }
-
-    if (apkDownloadHelpers.isNotEmpty()) {
-        SettingsItem(
-            onClick = { onOpenSubpage(SettingsSubpage.APK_DOWNLOAD_HELPERS) },
-            title = stringResource(R.string.settings_system_apk_download_helper),
-            subtitle = stringResource(
-                R.string.settings_system_apk_download_helper_trusted_count,
-                apkDownloadHelpers.count { it.packageName in trustedApkDownloadHelpers },
-                apkDownloadHelpers.size
-            ),
-            leadingContent = { ThemedIcon(icon = MaterialSymbols.Rounded.Download) }
         )
     }
 }

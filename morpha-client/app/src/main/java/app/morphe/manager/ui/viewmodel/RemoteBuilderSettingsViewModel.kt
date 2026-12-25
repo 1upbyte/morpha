@@ -67,13 +67,17 @@ class RemoteBuilderSettingsViewModel(
                 testState = ConnectionTestState.Failure("Enter a bearer token.")
                 return@launch
             }
-            credentialsStore.save(validUrl, cleanToken)
             serverUrlInput = validUrl
             tokenInput = cleanToken
             testState = ConnectionTestState.Testing
             val result = serverClient.healthCheck(validUrl, cleanToken)
             testState = result.fold(
-                onSuccess = { ConnectionTestState.Success },
+                onSuccess = {
+                    runCatching { credentialsStore.save(validUrl, cleanToken) }.fold(
+                        onSuccess = { ConnectionTestState.Success },
+                        onFailure = { ConnectionTestState.Failure(it.message ?: "Failed to save credentials") }
+                    )
+                },
                 onFailure = { ConnectionTestState.Failure(it.message ?: "Connection failed") }
             )
         }

@@ -27,35 +27,15 @@ import org.koin.androidx.compose.koinViewModel
 @Composable
 fun PatcherSettings(settingsViewModel: SettingsViewModel = koinViewModel()) {
     val prefs = settingsViewModel.prefs
-    val stripUnusedNativeLibs by prefs.stripUnusedNativeLibs.getAsState()
     val externalBatchPatchEnabled by prefs.externalBatchPatchEnabled.getAsState()
 
     SettingsColumn {
-        SettingsSection(
-            title = stringResource(R.string.settings_system_process_runtime),
-            icon = MaterialSymbols.Rounded.Memory
-        ) {
-            if (settingsViewModel.jvmRuntimeAvailable) {
-                JvmRuntimeSettings(settingsViewModel)
-            } else {
-                JvmRuntimeUnavailable()
-            }
-        }
-
         SettingsSection(
             title = stringResource(R.string.settings_section_patching),
             icon = MaterialSymbols.Rounded.Auto_fix_high
         ) {
             SettingsGroup {
                 BatteryOptimizationItem()
-                // Strip unused native libraries + filter split APKs for device
-                SettingsSwitchItem(
-                    checked = stripUnusedNativeLibs,
-                    onToggle = { settingsViewModel.setStripUnusedNativeLibs(!stripUnusedNativeLibs) },
-                    icon = MaterialSymbols.Rounded.Layers_clear,
-                    title = stringResource(R.string.settings_advanced_strip_unused_libs),
-                    subtitle = stringResource(R.string.settings_advanced_strip_unused_libs_description)
-                )
                 // Entry point other apps use to start a re-patch queue
                 SettingsSwitchItem(
                     checked = externalBatchPatchEnabled,

@@ -5,6 +5,7 @@
 
 package app.morphe.manager.ui.screen.settings.system
 
+import android.os.Build
 import androidx.compose.runtime.*
 import androidx.compose.ui.res.stringResource
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -70,7 +71,9 @@ fun InstallerSettings(settingsViewModel: SettingsViewModel = koinViewModel()) {
                 shizukuStatus = settingsViewModel.shizukuStatus,
                 onRequestShizukuPermission = settingsViewModel::requestShizukuPermission
             )
-            FoldingVisibility(visible = preferredToken.usesShizuku) {
+            FoldingVisibility(
+                visible = preferredToken.usesShizuku && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE
+            ) {
                 SettingsGroup {
                     SettingsSwitchItem(
                         checked = shizukuSpeedProfileDexopt,

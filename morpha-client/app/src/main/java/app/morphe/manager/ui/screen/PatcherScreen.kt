@@ -474,6 +474,14 @@ private fun PatcherScreenContent(
                         warningCount = runReport?.warnings?.size,
                         onReportClick = { showReport = true },
                         foreignFormFactor = foreignFormFactor,
+                        signingMismatchNotice = patcherViewModel.signingMismatch?.let { mismatch ->
+                            stringResource(
+                                R.string.remote_builds_signing_mismatch_body,
+                                mismatch.packageName,
+                                mismatch.installedSha256.take(12),
+                                mismatch.buildSha256.take(12)
+                            )
+                        },
                         onConfigureAppLinks = { showAppLinksDialog = true }.takeIf { linksOpenInBrowser },
                         onHomeClick = onBackClick,
                         onSaveClick = {

@@ -44,6 +44,7 @@ import app.morphe.manager.domain.selection.SavedPatchConfiguration
 import app.morphe.manager.notification.UpdateNotificationDelivery
 import app.morphe.manager.patcher.patch.*
 import app.morphe.manager.patcher.patch.PatchBundleInfo.Extensions.patchesByName
+import app.morphe.manager.remote.RemoteCredentialsStore
 import app.morphe.manager.ui.model.ApkDownloadHelperHost
 import app.morphe.manager.ui.model.DownloadedApkLookup
 import app.morphe.manager.ui.model.PostPatchPrompts
@@ -205,6 +206,7 @@ class BatchPatcherViewModel(
     updateDelivery: UpdateNotificationDelivery,
     downloadedApkFinder: DownloadedApkFinder,
     rootInstaller: RootInstaller,
+    private val remoteCredentialsStore: RemoteCredentialsStore,
     /** Panel the editor docks under its list, with the sets kept for the app and the copies. */
     val editPanel: SelectionPanelController
 ) : ViewModel(), ApkDownloadHelperHost {
@@ -837,10 +839,16 @@ class BatchPatcherViewModel(
         pm.launch(packageName)
     }
 
-    /** Starts the queue, first fetching the APKs the automatic pass finds missing or behind. */
+    /** Starts the queue, first verifying morpha-server is configured. */
     fun start() {
         if (autoStartPending) return
-        if (hasAutoDownloadWork) autoStartPending = true else coordinator.start()
+        viewModelScope.launch {
+            if (!remoteCredentialsStore.currentEndpoint().isConfigured) {
+                messages.show(R.string.remote_builds_not_configured)
+                return@launch
+            }
+            if (hasAutoDownloadWork) autoStartPending = true else coordinator.start()
+        }
     }
 
     fun cancel() {

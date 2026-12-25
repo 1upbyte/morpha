@@ -175,6 +175,8 @@ class PatcherViewModel(
     var remoteJobId: String? by mutableStateOf((input.selectedApp as? SelectedApp.Remote)?.existingJobId)
         private set
 
+    private var reconnectedAfterProcessDeath = false
+
     /** Metadata returned by morpha-server once the remote build succeeds. */
     var remoteBuildResult: RemoteBuildResult? by mutableStateOf(null)
         private set
@@ -611,6 +613,7 @@ class PatcherViewModel(
                 putInt(KEY_COMPLETED_PATCHES, patchRun.completedPatches)
                 putString(KEY_FAILED_PATCH, patchRun.failedPatch)
                 putBoolean(KEY_SUCCESS_SCREEN, showSuccessScreen)
+                remoteJobId?.let { putString(KEY_REMOTE_JOB_ID, it) }
                 _patcherSucceeded.value?.let { putBoolean(KEY_SUCCEEDED, it) }
             }
         }
@@ -632,6 +635,9 @@ class PatcherViewModel(
      */
     private fun restoreOutcome() {
         val progress = restoredProgress ?: return
+        progress.getString(KEY_REMOTE_JOB_ID)?.takeIf { it.isNotBlank() }?.let {
+            remoteJobId = it
+        }
         if (!progress.containsKey(KEY_SUCCEEDED)) return
 
         _patcherSucceeded.value = progress.getBoolean(KEY_SUCCEEDED)
@@ -972,6 +978,7 @@ class PatcherViewModel(
     private fun buildWorkerArgs(options: Options): PatcherWorker.Args {
         val selectedForRun = when (val selected = input.selectedApp) {
             is SelectedApp.Local -> selected.copy(file = inputFile ?: selected.file)
+            is SelectedApp.Remote -> selected.copy(existingJobId = remoteJobId ?: selected.existingJobId)
 
             else -> selected
         }
@@ -1075,6 +1082,22 @@ class PatcherViewModel(
                     }
 
                     WorkInfo.State.FAILED -> {
+                        val workerFailure = workInfo.outputData.getString(PatcherWorker.FAILURE_MESSAGE_KEY)
+                        val savedRemoteId = remoteJobId
+                        // Process death wipes in-memory WorkerRepository inputs, causing WorkManager's
+                        // restarted PatcherWorker to fail before producing a failure message. Reconnect
+                        // cleanly to the still-running morpha-server job instead of showing a false error.
+                        if (workerFailure.isNullOrBlank() &&
+                            !savedRemoteId.isNullOrBlank() &&
+                            input.selectedApp is SelectedApp.Remote &&
+                            !reconnectedAfterProcessDeath
+                        ) {
+                            reconnectedAfterProcessDeath = true
+                            val newId = launchWorker(input.options)
+                            patcherWorkerId = ParcelUuid(newId)
+                            observeWorker(newId)
+                            return@collect
+                        }
                         patchRun.stopStallWatch()
                         releaseForeground()
                         isPatching = false
@@ -1279,5 +1302,6 @@ class PatcherViewModel(
         private const val KEY_FAILED_PATCH = "failed_patch"
         private const val KEY_SUCCEEDED = "succeeded"
         private const val KEY_SUCCESS_SCREEN = "success_screen"
+        private const val KEY_REMOTE_JOB_ID = "remote_job_id"
     }
 }
