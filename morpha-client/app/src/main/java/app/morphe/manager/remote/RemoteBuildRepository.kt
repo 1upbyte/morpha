@@ -140,6 +140,7 @@ class RemoteBuildRepository(
             onProgress = onProgress
         )
         jobDao.updateLocalApk(job.id, canonical.absolutePath)
+        pruneCachedApks(keepJobId = job.id)
         if (destination.absolutePath != canonical.absolutePath) {
             withContext(Dispatchers.IO) {
                 destination.parentFile?.mkdirs()
@@ -147,6 +148,29 @@ class RemoteBuildRepository(
             }
         }
         destination
+    }
+
+    /**
+     * Bounds on-device remote APK cache growth over long-running auto-update use while preserving
+     * the current job, any undelivered jobs, and the most recent downloaded APKs for offline reinstall.
+     */
+    private suspend fun pruneCachedApks(keepJobId: String, maxCachedApks: Int = 8) = withContext(Dispatchers.IO) {
+        runCatching {
+            val dir = fs.remoteBuildsDir
+            val files = dir.listFiles { f -> f.isFile && f.name.endsWith(".apk") } ?: return@runCatching
+            if (files.size <= maxCachedApks) return@runCatching
+            val protectedNames = buildSet {
+                add("$keepJobId.apk")
+                jobDao.getPendingDelivery().forEach { add("${it.jobId}.apk") }
+            }
+            files.sortedByDescending { it.lastModified() }
+                .drop(maxCachedApks)
+                .filterNot { it.name in protectedNames }
+                .forEach { old ->
+                    old.delete()
+                    File("${old.path}.part").delete()
+                }
+        }
     }
 
     suspend fun markInstalled(jobId: String) {

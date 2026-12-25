@@ -101,9 +101,12 @@ class StorageStatsRepository(
     }
 
     suspend fun clearTemporary(): Long = withContext(Dispatchers.IO) {
-        val freed = filesystem.tempDir.totalBytes() + filesystem.uiTempDir.totalBytes()
+        val freed = filesystem.tempDir.totalBytes() +
+            filesystem.uiTempDir.totalBytes() +
+            filesystem.remoteBuildsDir.totalBytes()
         filesystem.tempDir.wipeContents()
         filesystem.uiTempDir.wipeContents()
+        filesystem.remoteBuildsDir.wipeContents()
         refresh()
         freed
     }
@@ -139,7 +142,9 @@ class StorageStatsRepository(
             httpCacheBytes = filesystem.httpCacheDir.totalBytes(),
             installerShareBytes = File(app.cacheDir, InstallerFileProvider.SHARE_DIR).totalBytes(),
             patcherWorkspaceBytes = collectPatcherWorkspaceEntries().sumOf { it.totalBytes() },
-            temporaryBytes = filesystem.tempDir.totalBytes() + filesystem.uiTempDir.totalBytes(),
+            temporaryBytes = filesystem.tempDir.totalBytes() +
+                filesystem.uiTempDir.totalBytes() +
+                filesystem.remoteBuildsDir.totalBytes(),
             deviceFreeBytes = readDeviceFreeBytes()
         )
     }
