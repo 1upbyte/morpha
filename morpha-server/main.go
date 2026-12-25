@@ -43,8 +43,8 @@ func mainRun(args []string) error {
 		command = args[0]
 		args = args[1:]
 	}
-	if command != "serve" && command != "check" && command != "token" && command != "gplay-auth" {
-		return errors.New("usage: morpha-server [-config FILE] [serve | check | token add NAME [--stdin] | token revoke NAME | token list | gplay-auth EMAIL [OAUTH_TOKEN | --stdin]]")
+	if command != "serve" && command != "check" && command != "token" && command != "signature" && command != "gplay-auth" {
+		return errors.New("usage: morpha-server [-config FILE] [serve | check | token add NAME [--stdin] | token revoke NAME | token list | signature list | signature revoke PACKAGE | gplay-auth EMAIL [OAUTH_TOKEN | --stdin]]")
 	}
 	if command == "gplay-auth" {
 		return gplayAuthCommand(c, args)
@@ -56,6 +56,9 @@ func mainRun(args []string) error {
 	defer s.db.Close()
 	if command == "token" {
 		return tokenCommand(s, c, args)
+	}
+	if command == "signature" {
+		return signatureCommand(s, args)
 	}
 	lock, err := os.OpenFile(filepath.Join(c.DataDir, "server.lock"), os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
@@ -190,6 +193,55 @@ func tokenCommand(s *Store, c Config, args []string) error {
 		return json.NewEncoder(os.Stdout).Encode(tokens)
 	default:
 		return errors.New("unknown token command")
+	}
+}
+
+func signatureCommand(s *Store, args []string) error {
+	if len(args) == 0 {
+		return errors.New("signature command requires list or revoke")
+	}
+	switch args[0] {
+	case "list":
+		if len(args) != 1 {
+			return errors.New("usage: signature list")
+		}
+		rows, err := s.db.Query(`SELECT package_name,cert_sha256,first_seen_at FROM package_signatures ORDER BY package_name`)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		pins := []map[string]any{}
+		for rows.Next() {
+			var pkg, cert string
+			var seen int64
+			if err = rows.Scan(&pkg, &cert, &seen); err != nil {
+				return err
+			}
+			pins = append(pins, map[string]any{
+				"package_name":  pkg,
+				"cert_sha256":   cert,
+				"first_seen_at": seen,
+			})
+		}
+		if err = rows.Err(); err != nil {
+			return err
+		}
+		return json.NewEncoder(os.Stdout).Encode(pins)
+	case "revoke":
+		if len(args) != 2 || strings.TrimSpace(args[1]) == "" {
+			return errors.New("usage: signature revoke PACKAGE")
+		}
+		res, err := s.db.Exec(`DELETE FROM package_signatures WHERE package_name=?`, strings.TrimSpace(args[1]))
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		if err == nil && n == 0 {
+			return fmt.Errorf("no pinned signature found for %s", strings.TrimSpace(args[1]))
+		}
+		return err
+	default:
+		return errors.New("unknown signature command")
 	}
 }
 

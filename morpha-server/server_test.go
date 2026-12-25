@@ -1589,4 +1589,18 @@ func TestReadAPKPackageNameAndCappedLogTailAndAPKPureWideRetry(t *testing.T) {
 	if err != nil || ver != "2026.40.0" || digest != hashBytes(arm64) {
 		t.Fatalf("expected 503 retry + wide ABI fallback to resolve arm64 2026.40.0; got ver=%q err=%v\nlog:\n%s", ver, err, logBuf.String())
 	}
+
+	// 4. signatureCommand lists and revokes TOFU-pinned upstream certificates cleanly.
+	if _, err := s.db.Exec(`INSERT INTO package_signatures(package_name,cert_sha256,first_seen_at) VALUES(?,?,?)`, "tv.twitch.android.app", goodCert, 1700000000); err != nil {
+		t.Fatal(err)
+	}
+	if err := signatureCommand(s, []string{"list"}); err != nil {
+		t.Fatalf("signature list failed: %v", err)
+	}
+	if err := signatureCommand(s, []string{"revoke", "tv.twitch.android.app"}); err != nil {
+		t.Fatalf("signature revoke failed: %v", err)
+	}
+	if err := signatureCommand(s, []string{"revoke", "tv.twitch.android.app"}); err == nil {
+		t.Fatalf("expected second revoke of already-removed package to return error")
+	}
 }
