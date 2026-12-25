@@ -147,7 +147,7 @@ class SettingsViewModel(
     /** Persists the selected update check interval and reschedules the worker on non-GMS devices. */
     fun selectUpdateInterval(interval: ScheduleInterval) = viewModelScope.launch {
         prefs.updateCheckInterval.update(interval)
-        updateDelivery.sync()
+        updateDelivery.sync(reschedule = true)
     }
 
     fun setAutoUpdates(mode: AutoUpdates) = viewModelScope.launch {

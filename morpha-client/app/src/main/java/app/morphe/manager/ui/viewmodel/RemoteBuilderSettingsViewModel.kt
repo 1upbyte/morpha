@@ -74,7 +74,10 @@ class RemoteBuilderSettingsViewModel(
             testState = result.fold(
                 onSuccess = {
                     runCatching { credentialsStore.save(validUrl, cleanToken) }.fold(
-                        onSuccess = { ConnectionTestState.Success },
+                        onSuccess = {
+                            updateDelivery.sync()
+                            ConnectionTestState.Success
+                        },
                         onFailure = { ConnectionTestState.Failure(it.message ?: "Failed to save credentials") }
                     )
                 },

@@ -91,7 +91,11 @@ class UpdateCheckWorker(
     companion object {
         const val WORK_NAME = "morphe_update_check"
 
-        fun schedule(context: Context, interval: ScheduleInterval = ScheduleInterval.DAILY) {
+        fun schedule(
+            context: Context,
+            interval: ScheduleInterval = ScheduleInterval.DAILY,
+            reschedule: Boolean = false
+        ) {
             val constraints = Constraints.Builder()
                 .setRequiredNetworkType(NetworkType.CONNECTED)
                 .build()
@@ -103,13 +107,19 @@ class UpdateCheckWorker(
                 .setInitialDelay(interval.minutes, TimeUnit.MINUTES)
                 .build()
 
+            val policy = if (reschedule) {
+                ExistingPeriodicWorkPolicy.UPDATE
+            } else {
+                ExistingPeriodicWorkPolicy.KEEP
+            }
+
             WorkManager.getInstance(context).enqueueUniquePeriodicWork(
                 WORK_NAME,
-                ExistingPeriodicWorkPolicy.UPDATE,
+                policy,
                 request
             )
 
-            Log.d(LOG_TAG, "UpdateCheckWorker: periodic update check scheduled (every ${interval.minutes}m / ${interval.name})")
+            Log.d(LOG_TAG, "UpdateCheckWorker: periodic update check scheduled (every ${interval.minutes}m / ${interval.name}, policy=$policy)")
         }
 
         fun cancel(context: Context) {

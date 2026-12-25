@@ -22,10 +22,10 @@ class UpdateNotificationDelivery(
     /** Morpha always schedules WorkManager checks rather than relying on upstream FCM topics. */
     val hasGms: Boolean = false
 
-    suspend fun sync() {
+    suspend fun sync(reschedule: Boolean = false) {
         val enabled = prefs.backgroundUpdateNotifications.get() || prefs.remoteAutoBuildEnabled.get()
         if (enabled) {
-            UpdateCheckWorker.schedule(app, prefs.updateCheckInterval.get())
+            UpdateCheckWorker.schedule(app, prefs.updateCheckInterval.get(), reschedule = reschedule)
         } else {
             UpdateCheckWorker.cancel(app)
         }
