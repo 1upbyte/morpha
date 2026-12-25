@@ -247,4 +247,20 @@ class MorphaRemoteClientTest {
             dir.deleteRecursively()
         }
     }
+
+    @Test
+    fun `encodePatchOptions handles sets as JSON arrays and drops non-finite floats`() {
+        val encoded = encodePatchOptions(
+            mapOf(
+                "tags" to linkedSetOf("alpha", "beta"),
+                "badFloat" to Float.NaN,
+                "badDouble" to Double.POSITIVE_INFINITY,
+                "okDouble" to 1.5
+            )
+        )
+        assertEquals("""["alpha","beta"]""", encoded["tags"].toString())
+        assertEquals("1.5", encoded["okDouble"].toString())
+        assertFalse("badFloat" in encoded)
+        assertFalse("badDouble" in encoded)
+    }
 }

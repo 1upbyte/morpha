@@ -1,6 +1,7 @@
 package app.morphe.manager.remote
 
 import android.os.Build
+import app.morphe.manager.domain.bundles.GitHubPullRequestBundle
 import app.morphe.manager.domain.bundles.PatchBundleSource
 import app.morphe.manager.domain.bundles.RemotePatchBundle
 import app.morphe.manager.domain.manager.PreferencesManager
@@ -8,7 +9,6 @@ import app.morphe.manager.domain.repository.PatchBundleRepository
 import app.morphe.manager.util.Options
 import app.morphe.manager.util.PatchSelection
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -40,7 +40,8 @@ class RemoteBuildRequestBuilder(
         versionCode: Long? = null,
         deviceAbis: List<String> = Build.SUPPORTED_ABIS?.toList().orEmpty()
     ): RemoteBuildRequest = withContext(Dispatchers.IO) {
-        val sourcesByUid = patchBundleRepository.sources.first().associateBy { it.uid }
+        val snapshot = patchBundleRepository.awaitSnapshot()
+        val sourcesByUid = snapshot.sources.associateBy { it.uid }
         val bundles = mutableListOf<RemoteBundle>()
         val seenPatchNamesLower = mutableSetOf<String>()
 
@@ -50,6 +51,11 @@ class RemoteBuildRequestBuilder(
             .forEach { (uid, patchNames) ->
                 val source = sourcesByUid[uid]
                     ?: throw IllegalStateException("Selected patch source (uid=$uid) is no longer available.")
+                if (source is GitHubPullRequestBundle) {
+                    throw IllegalArgumentException(
+                        "GitHub PR patch source \"${source.displayTitle}\" requires authenticated GitHub downloads and cannot be used with remote builds."
+                    )
+                }
                 val remoteSource = source as? RemotePatchBundle
                     ?: throw IllegalArgumentException(
                         "Remote builds require remote patch sources. \"${source.displayTitle}\" is a local-only bundle."
@@ -96,13 +102,16 @@ class RemoteBuildRequestBuilder(
         }
 
         val stripLibs = prefs.stripUnusedNativeLibs.get()
+        val compatibleDeviceAbis = deviceAbis.filter { it in SUPPORTED_REMOTE_ABIS }.distinct()
         val architectures = if (stripLibs) {
-            deviceAbis.firstOrNull { it in SUPPORTED_REMOTE_ABIS }?.let { listOf(it) }
+            compatibleDeviceAbis.firstOrNull()?.let { listOf(it) }
         } else {
-            null
+            // Still send all device-supported ABIs so morpha-server never fetches a foreign-ABI APK
+            // (e.g. armeabi-v7a or x86_64 on an arm64-v8a-only device).
+            compatibleDeviceAbis.takeIf { it.isNotEmpty() }
         }
 
-        val expectedSignatures = patchBundleRepository.appMetadata.value[packageName]
+        val expectedSignatures = snapshot.appMetadata[packageName]
             ?.signatures
             ?.mapNotNull { normalizeOptionalSha256(it) }
             ?.distinct()
@@ -137,9 +146,11 @@ internal fun toJsonElement(value: Any?): JsonElement? = when (value) {
     null -> null
     is JsonElement -> value
     is Boolean -> JsonPrimitive(value)
+    is Float -> if (value.isFinite()) JsonPrimitive(value) else null
+    is Double -> if (value.isFinite()) JsonPrimitive(value) else null
     is Number -> JsonPrimitive(value)
     is String -> JsonPrimitive(value)
-    is List<*> -> JsonArray(value.map { item -> toJsonElement(item) ?: JsonNull })
+    is Iterable<*> -> JsonArray(value.map { item -> toJsonElement(item) ?: JsonNull })
     is Array<*> -> JsonArray(value.map { item -> toJsonElement(item) ?: JsonNull })
     else -> JsonPrimitive(value.toString())
 }

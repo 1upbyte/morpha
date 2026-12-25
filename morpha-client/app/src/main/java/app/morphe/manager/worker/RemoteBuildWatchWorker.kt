@@ -123,11 +123,13 @@ class RemoteBuildWatchWorker(
             throw e
         } catch (e: Exception) {
             Log.e(LOG_TAG, "Failed to download completed build ${remote.id}", e)
-            notifyBuildStatus(
-                jobId = remote.id,
-                title = "${tracked.packageName} ${tracked.version} ready on server",
-                text = "Tap to open Morpha and download/install."
-            )
+            if (runAttemptCount >= 2) {
+                notifyBuildStatus(
+                    jobId = remote.id,
+                    title = "${tracked.packageName} ${tracked.version} ready on server",
+                    text = "Tap to open Morpha and download/install."
+                )
+            }
             throw e
         }
 
@@ -146,10 +148,10 @@ class RemoteBuildWatchWorker(
 
         // Attempt silent background update for auto-submitted builds when eligible.
         if (tracked.autoSubmitted && prefs.remoteAutoBuildEnabled.get()) {
-            val installedSilently = trySilentBackgroundInstall(apkFile, outputPackage, tracked)
-            if (installedSilently) {
+            val installedType = trySilentBackgroundInstall(apkFile, outputPackage, tracked)
+            if (installedType != null) {
                 remoteBuildRepository.markInstalled(remote.id)
-                recordInstalledBuild(apkFile, outputPackage, tracked)
+                recordInstalledBuild(apkFile, outputPackage, tracked, installedType)
                 notifyBuildStatus(
                     jobId = remote.id,
                     title = "Updated $outputPackage ${result.version}",
@@ -170,7 +172,7 @@ class RemoteBuildWatchWorker(
         apkFile: File,
         targetPackage: String,
         tracked: RemoteBuildJob
-    ): Boolean {
+    ): InstallType? {
         val token = installerManager.getPreferredToken()
         return try {
             when (token) {
@@ -178,48 +180,52 @@ class RemoteBuildWatchWorker(
                 InstallerManager.Token.ShizukuPlayStore -> {
                     val status = installerManager.shizukuStatus()
                     if (!status.running || !status.permissionGranted) {
-                        return false
+                        return null
                     }
                     val res = if (token == InstallerManager.Token.ShizukuPlayStore) {
                         sessionInstaller.installShizukuAsPlayStore(apkFile, targetPackage)
                     } else {
                         sessionInstaller.installShizuku(apkFile, targetPackage)
                     }
-                    res is InstallResult.Success
+                    if (res is InstallResult.Success) InstallType.SHIZUKU else null
                 }
 
                 InstallerManager.Token.Internal -> {
                     if (!sessionInstaller.canUpdateSilently(targetPackage)) {
-                        return false
+                        return null
                     }
-                    val res = sessionInstaller.installInternal(apkFile)
-                    res is InstallResult.Success
+                    val res = sessionInstaller.installInternal(apkFile, silentOnly = true)
+                    if (res is InstallResult.Success) InstallType.DEFAULT else null
                 }
 
-                else -> false
+                else -> null
             }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             Log.w(LOG_TAG, "Silent background update unavailable for ${tracked.packageName}; falling back to notification", e)
-            false
+            null
         }
     }
 
     private suspend fun recordInstalledBuild(
         apkFile: File,
         outputPackage: String,
-        tracked: RemoteBuildJob
+        tracked: RemoteBuildJob,
+        installType: InstallType
     ) {
         runCatching {
             val selection = remoteBuildRepository.decodeSelectedPatches(tracked)
+            val isClone = outputPackage != tracked.packageName &&
+                tracked.targetPackageName?.let { it != outputPackage } != false &&
+                !outputPackage.startsWith("app.morphe.android.")
             installedAppRepository.recordPatchedBuild(
                 apk = apkFile,
                 currentPackageName = outputPackage,
                 originalPackageName = tracked.packageName,
-                isClone = outputPackage != tracked.packageName,
+                isClone = isClone,
                 version = tracked.version,
-                installType = InstallType.DEFAULT,
+                installType = installType,
                 patchSelection = selection
             )
         }.onFailure {

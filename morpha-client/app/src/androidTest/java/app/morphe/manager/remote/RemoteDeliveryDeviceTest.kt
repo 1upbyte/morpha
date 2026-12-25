@@ -242,5 +242,11 @@ class RemoteDeliveryDeviceTest {
         assertEquals("2.0", requests.single().version)
         assertNull(requests.single().apk)
         awaitDelivered()
+
+        // Calling checkAndSubmitUpdates again right away must NOT re-submit or re-notify
+        // while the completed build is already delivered and awaiting install.
+        val repeatCount = koin.get<RemoteAutoUpdateCoordinator>().checkAndSubmitUpdates()
+        assertEquals(0, repeatCount, "Expected already-delivered build not to trigger notification storm")
+        assertEquals(1, requests.size)
     }
 }

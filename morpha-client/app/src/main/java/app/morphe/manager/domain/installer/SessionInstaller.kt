@@ -98,14 +98,21 @@ class SessionInstaller(
      * the session ended without reporting how.
      * @throws SessionDeadException if the session was killed before completion.
      */
-    suspend fun installInternal(apkFile: File): InstallResult {
+    suspend fun installInternal(apkFile: File, silentOnly: Boolean = false): InstallResult {
         requireApkPresent(apkFile)
-        val silentUpdate = !silentUpdatesRefused
-        Log.d(TAG, "installInternal: ${apkFile.name} (${apkFile.length()} bytes), silentUpdate=$silentUpdate")
+        val silentUpdate = silentOnly || !silentUpdatesRefused
+        Log.d(TAG, "installInternal: ${apkFile.name} (${apkFile.length()} bytes), silentUpdate=$silentUpdate, silentOnly=$silentOnly")
+        if (silentOnly && silentUpdatesRefused) {
+            return InstallResult.Failure("Silent updates are not supported on this device")
+        }
         return try {
-            val result = awaitSession(apkFile, silentUpdate)
+            val result = awaitSession(apkFile, silentUpdate, silentOnly)
             if (result is InstallResult.Failure && isDexMetadataRejection(result.message)) {
-                awaitSession(apkFile, !silentUpdatesRefused)
+                if (silentOnly && silentUpdatesRefused) {
+                    result
+                } else {
+                    awaitSession(apkFile, silentOnly || !silentUpdatesRefused, silentOnly)
+                }
             } else {
                 result
             }
@@ -116,20 +123,24 @@ class SessionInstaller(
         }
     }
 
-    private suspend fun awaitSession(apkFile: File, silentUpdate: Boolean): InstallResult {
-        if (!silentUpdate) return commitSession(apkFile, requireUserAction = true)
+    private suspend fun awaitSession(apkFile: File, silentUpdate: Boolean, silentOnly: Boolean = false): InstallResult {
+        if (!silentUpdate) return commitSession(apkFile, requireUserAction = true, silentOnly = false)
 
         return try {
-            commitSession(apkFile, requireUserAction = false)
+            commitSession(apkFile, requireUserAction = false, silentOnly = silentOnly)
         } catch (e: SilentInstallRefusedException) {
             silentUpdatesRefused = true
+            if (silentOnly) {
+                Log.w(TAG, "Silent update refused by the platform (${e.message}); falling back to notification")
+                return InstallResult.Failure(e.message ?: "Silent update refused")
+            }
             Log.w(TAG, "Silent update refused by the platform (${e.message}), asking the user instead")
-            commitSession(apkFile, requireUserAction = true)
+            commitSession(apkFile, requireUserAction = true, silentOnly = false)
         }
     }
 
     @SuppressLint("RequestInstallPackagesPolicy")
-    private suspend fun commitSession(apkFile: File, requireUserAction: Boolean): InstallResult {
+    private suspend fun commitSession(apkFile: File, requireUserAction: Boolean, silentOnly: Boolean = false): InstallResult {
         // With the dialog asked for up front, an abort can only be the user dismissing it
         var userActionShown = requireUserAction
         val installer = app.packageManager.packageInstaller
@@ -220,6 +231,12 @@ class SessionInstaller(
                                         }
 
                                         PackageInstaller.STATUS_PENDING_USER_ACTION -> {
+                                            if (silentOnly) {
+                                                app.unregisterReceiver(this)
+                                                runCatching { installer.abandonSession(sessionId) }
+                                                cont.resume(InstallResult.Failure("Silent install requires user confirmation"))
+                                                return
+                                            }
                                             // The session may be killed by a system component after this
                                             // broadcast, so the receiver is kept alive intentionally.
                                             userActionShown = true

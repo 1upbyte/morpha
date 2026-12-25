@@ -321,6 +321,7 @@ class PatcherWorker(
             if (job.isFailed) {
                 val reason = job.error?.takeIf { it.isNotBlank() } ?: "Remote build failed"
                 args.logger.error("Remote build failed: $reason")
+                runCatching { remoteBuildRepository.markDelivered(job.id) }
                 args.onProgress(null, State.FAILED, reason)
                 return Result.failure(workDataOf(FAILURE_MESSAGE_KEY to reason.truncateForWorkData()))
             }
@@ -329,6 +330,7 @@ class PatcherWorker(
                 val reason = job.error?.takeIf { it.isNotBlank() }
                     ?: "Remote build expired on the server before download. Submit a new build."
                 args.logger.error(reason)
+                runCatching { remoteBuildRepository.markDelivered(job.id) }
                 args.onProgress(null, State.FAILED, reason)
                 return Result.failure(workDataOf(FAILURE_MESSAGE_KEY to reason.truncateForWorkData()))
             }
@@ -340,6 +342,9 @@ class PatcherWorker(
                 "Remote build succeeded: ${result.packageName} ${result.version}, " +
                         "${result.appliedPatches.size} applied patches, sha256=${result.sha256.take(12)}..."
             )
+            repeat(result.appliedPatches.size) {
+                args.onPatchCompleted()
+            }
 
             // Step 4: Download & verify signed APK from morpha-server.
             advanceToRank(4, "Downloading & verifying signed APK")
@@ -370,6 +375,9 @@ class PatcherWorker(
                 )
             }
             args.onRemoteBuildResult(result, signingCompat)
+
+            // Mark delivered in the background watch queue since foreground observation handled download.
+            runCatching { remoteBuildRepository.markDelivered(job.id) }
 
             // Mark all steps complete.
             while (currentStepRank <= 4) {

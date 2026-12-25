@@ -5,20 +5,26 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
-import app.morphe.manager.data.room.apps.installed.InstallType
 import app.morphe.manager.data.room.remote.RemoteBuildJob
 import app.morphe.manager.domain.repository.InstalledAppRepository
+import app.morphe.manager.domain.repository.PatchBundleRepository
 import app.morphe.manager.remote.RemoteBuildRepository
 import app.morphe.manager.remote.RemoteBuildResult
 import app.morphe.manager.remote.RemoteCredentialsStore
 import app.morphe.manager.remote.RemoteSigningChecker
 import app.morphe.manager.remote.SigningCompatibility
+import app.morphe.manager.remote.sha256File
 import app.morphe.manager.ui.model.SelectedApp
 import app.morphe.manager.ui.model.navigation.Patcher
+import app.morphe.manager.ui.model.patchDeclaresPackageName
+import app.morphe.manager.ui.model.producesClone
 import app.morphe.manager.util.PM
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -29,11 +35,17 @@ class RemoteBuildsViewModel(
     private val credentialsStore: RemoteCredentialsStore,
     private val signingChecker: RemoteSigningChecker,
     private val installedAppRepository: InstalledAppRepository,
+    private val patchBundleRepository: PatchBundleRepository,
     private val pm: PM
 ) : ViewModel() {
 
     val jobs: StateFlow<List<RemoteBuildJob>> = remoteBuildRepository.observeJobs()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    val isServerConfiguredFlow: StateFlow<Boolean> = credentialsStore.endpointFlow
+        .map { it.isConfigured }
+        .distinctUntilChanged()
+        .stateIn(viewModelScope, SharingStarted.Eagerly, credentialsStore.currentEndpointBlocking().isConfigured)
 
     var syncing by mutableStateOf(false)
         private set
@@ -45,6 +57,9 @@ class RemoteBuildsViewModel(
         private set
 
     var actionError by mutableStateOf<String?>(null)
+        private set
+
+    var actionNotice by mutableStateOf<String?>(null)
         private set
 
     var viewingLogsJobId by mutableStateOf<String?>(null)
@@ -60,11 +75,13 @@ class RemoteBuildsViewModel(
         private set
 
     val isServerConfigured: Boolean
-        get() = credentialsStore.currentEndpointBlocking().isConfigured
+        get() = isServerConfiguredFlow.value
 
     init {
-        if (isServerConfigured) {
-            syncHistory()
+        viewModelScope.launch {
+            isServerConfiguredFlow.collect { configured ->
+                if (configured) syncHistory()
+            }
         }
     }
 
@@ -112,6 +129,26 @@ class RemoteBuildsViewModel(
         )
     }
 
+    fun canRetry(job: RemoteBuildJob): Boolean =
+        (job.isFailed || job.isExpired) && remoteBuildRepository.decodeSelectedPatches(job).isNotEmpty()
+
+    fun buildRetryParams(job: RemoteBuildJob): Patcher.ViewModelParams {
+        val selected = remoteBuildRepository.decodeSelectedPatches(job)
+        val scope = remoteBuildRepository.decodeSourceScope(job)
+        return Patcher.ViewModelParams(
+            selectedApp = SelectedApp.Remote(
+                packageName = job.packageName,
+                version = job.version,
+                existingJobId = null
+            ),
+            selectedPatches = selected,
+            options = emptyMap(),
+            selectedByHand = job.selectedByHand,
+            sourceScope = scope,
+            targetPackageName = job.targetPackageName
+        )
+    }
+
     fun openLogs(jobId: String) {
         viewingLogsJobId = jobId
         viewingLogsText = null
@@ -145,6 +182,31 @@ class RemoteBuildsViewModel(
         actionError = null
     }
 
+    fun clearActionNotice() {
+        actionNotice = null
+    }
+
+    fun onInstallStateChanged(state: InstallViewModel.InstallState) {
+        when (state) {
+            is InstallViewModel.InstallState.Installed -> {
+                busyJobId = null
+                actionError = null
+                actionNotice = "Installed ${state.packageName}"
+            }
+            is InstallViewModel.InstallState.Error -> {
+                busyJobId = null
+                actionError = state.message
+            }
+            is InstallViewModel.InstallState.Conflict -> {
+                busyJobId = null
+            }
+            is InstallViewModel.InstallState.Ready -> {
+                busyJobId = null
+            }
+            is InstallViewModel.InstallState.Installing -> Unit
+        }
+    }
+
     fun downloadAndInstall(
         job: RemoteBuildJob,
         installViewModel: InstallViewModel,
@@ -160,29 +222,55 @@ class RemoteBuildsViewModel(
         }
         signingWarning = null
         actionError = null
+        actionNotice = null
         busyJobId = job.jobId
         viewModelScope.launch {
+            var installStarted = false
             try {
-                val remoteJob = remoteBuildRepository.refreshJob(job.jobId)
-                if (!remoteJob.isSucceeded) {
-                    actionError = remoteJob.error ?: "Build is not ready (${remoteJob.status})."
-                    return@launch
+                // Reuse already-downloaded, SHA-256-verified local APK so installing works offline
+                // and even after morpha-server expires the remote output.
+                val expectedSha = decodeResult(job)?.sha256
+                val cachedLocal = job.localApkPath?.let(::File)?.takeIf { file ->
+                    file.isFile && (expectedSha.isNullOrBlank() || withContext(Dispatchers.IO) {
+                        runCatching { sha256File(file).equals(expectedSha, ignoreCase = true) }.getOrDefault(false)
+                    })
                 }
-                val apkFile: File = remoteBuildRepository.downloadSignedApk(remoteJob)
+                val apkFile: File = if (cachedLocal != null) {
+                    cachedLocal
+                } else {
+                    val remoteJob = remoteBuildRepository.refreshJob(job.jobId)
+                    if (!remoteJob.isSucceeded) {
+                        actionError = remoteJob.error ?: "Build is not ready (${remoteJob.status})."
+                        return@launch
+                    }
+                    remoteBuildRepository.downloadSignedApk(remoteJob)
+                }
                 val pkgInfo = withContext(Dispatchers.IO) { pm.getPackageInfo(apkFile) }
-                val outputPkg = pkgInfo?.packageName ?: remoteJob.result?.packageName ?: job.packageName
+                val outputPkg = pkgInfo?.packageName ?: decodeResult(job)?.packageName ?: job.packageName
+                val selected = remoteBuildRepository.decodeSelectedPatches(job)
+                val bundles = patchBundleRepository.scopedBundleInfoFlow(
+                    packageName = job.packageName,
+                    version = job.version,
+                    versionCode = null
+                ).first()
+                installStarted = true
                 installViewModel.install(
                     outputFile = apkFile,
                     originalPackageName = job.packageName,
                     onPersistApp = { currentPkg, installType ->
                         withContext(Dispatchers.IO) {
-                            val selected = remoteBuildRepository.decodeSelectedPatches(job)
                             val targetPkg = currentPkg ?: outputPkg
+                            val isClone = producesClone(
+                                originalPackageName = job.packageName,
+                                resultPackageName = targetPkg,
+                                selection = selected,
+                                declaresPackageName = bundles::patchDeclaresPackageName
+                            )
                             installedAppRepository.recordPatchedBuild(
                                 apk = apkFile,
                                 currentPackageName = targetPkg,
                                 originalPackageName = job.packageName,
-                                isClone = targetPkg != job.packageName,
+                                isClone = isClone,
                                 version = job.version,
                                 installType = installType,
                                 patchSelection = selected
@@ -196,7 +284,9 @@ class RemoteBuildsViewModel(
             } catch (e: Exception) {
                 actionError = e.message ?: "Failed to download or install remote build."
             } finally {
-                busyJobId = null
+                if (!installStarted) {
+                    busyJobId = null
+                }
             }
         }
     }

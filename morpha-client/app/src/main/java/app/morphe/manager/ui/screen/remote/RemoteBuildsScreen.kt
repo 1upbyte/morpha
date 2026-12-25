@@ -34,8 +34,71 @@ fun RemoteBuildsScreen(
     installViewModel: InstallViewModel = koinViewModel()
 ) {
     val jobs by viewModel.jobs.collectAsStateWithLifecycle()
+    val isServerConfigured by viewModel.isServerConfiguredFlow.collectAsStateWithLifecycle()
+    val installState = installViewModel.installState
+    val installStateAtOpen = remember { installState }
+    var installConflict by remember { mutableStateOf<InstallViewModel.InstallState.Conflict?>(null) }
+
+    LaunchedEffect(installState) {
+        if (installState === installStateAtOpen) return@LaunchedEffect
+        viewModel.onInstallStateChanged(installState)
+        installConflict = installState as? InstallViewModel.InstallState.Conflict
+    }
 
     InstallerFlowDialogs(installViewModel = installViewModel)
+
+    installConflict?.let { conflict ->
+        AlertDialog(
+            onDismissRequest = {
+                installConflict = null
+                installViewModel.resetInstallState()
+            },
+            icon = { Icon(MaterialSymbols.Rounded.Warning, contentDescription = null) },
+            title = { Text(stringResource(R.string.remote_builds_signing_mismatch_title)) },
+            text = {
+                Text(
+                    if (conflict.canUninstall) {
+                        "An existing installation of ${conflict.packageName} conflicts with this build. Uninstall it and install the new build?"
+                    } else {
+                        "Installation conflicted with ${conflict.packageName}, which cannot be uninstalled from Morpha."
+                    }
+                )
+            },
+            confirmButton = {
+                if (conflict.canUninstall) {
+                    TextButton(
+                        onClick = {
+                            installConflict = null
+                            installViewModel.requestUninstall(conflict.packageName, installAfterUninstall = true)
+                        }
+                    ) {
+                        Text(stringResource(R.string.uninstall))
+                    }
+                } else {
+                    TextButton(
+                        onClick = {
+                            installConflict = null
+                            installViewModel.resetInstallState()
+                        }
+                    ) {
+                        Text(stringResource(R.string.close))
+                    }
+                }
+            },
+            dismissButton = if (conflict.canUninstall) {
+                {
+                    TextButton(
+                        onClick = {
+                            installConflict = null
+                            installViewModel.resetInstallState()
+                        }
+                    ) {
+                        Text(stringResource(android.R.string.cancel))
+                    }
+                }
+            } else null
+        )
+    }
 
     viewModel.viewingLogsJobId?.let { jobId ->
         AlertDialog(
@@ -120,7 +183,7 @@ fun RemoteBuildsScreen(
             ) {
                 FilledTonalButton(
                     onClick = viewModel::syncHistory,
-                    enabled = !viewModel.syncing && viewModel.isServerConfigured
+                    enabled = !viewModel.syncing && isServerConfigured
                 ) {
                     if (viewModel.syncing) {
                         CircularProgressIndicator(
@@ -141,7 +204,7 @@ fun RemoteBuildsScreen(
                 }
             }
 
-            if (!viewModel.isServerConfigured) {
+            if (!isServerConfigured) {
                 Surface(
                     color = MaterialTheme.colorScheme.secondaryContainer,
                     shape = MaterialTheme.shapes.medium,
@@ -187,6 +250,30 @@ fun RemoteBuildsScreen(
                 }
             }
 
+            viewModel.actionNotice?.let { notice ->
+                Surface(
+                    color = MaterialTheme.colorScheme.primaryContainer,
+                    contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                    shape = MaterialTheme.shapes.medium,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier.padding(12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = notice,
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.weight(1f)
+                        )
+                        TextButton(onClick = viewModel::clearActionNotice) {
+                            Text(stringResource(R.string.close))
+                        }
+                    }
+                }
+            }
+
             if (jobs.isEmpty()) {
                 Box(
                     modifier = Modifier
@@ -212,7 +299,9 @@ fun RemoteBuildsScreen(
                                 appliedPatches = viewModel.decodeAppliedPatches(job),
                                 signingCompat = if (job.isSucceeded) viewModel.signingCompatibility(job) else null,
                                 busy = viewModel.busyJobId == job.jobId,
+                                canRetry = viewModel.canRetry(job),
                                 onReconnect = { onReconnect(viewModel.buildReconnectParams(job)) },
+                                onRetry = { onReconnect(viewModel.buildRetryParams(job)) },
                                 onInstall = { viewModel.downloadAndInstall(job, installViewModel) },
                                 onViewLogs = { viewModel.openLogs(job.jobId) },
                                 onDelete = { viewModel.deleteLocalRecord(job.jobId) }
@@ -231,7 +320,9 @@ private fun RemoteBuildJobCard(
     appliedPatches: List<String>,
     signingCompat: SigningCompatibility?,
     busy: Boolean,
+    canRetry: Boolean,
     onReconnect: () -> Unit,
+    onRetry: () -> Unit,
     onInstall: () -> Unit,
     onViewLogs: () -> Unit,
     onDelete: () -> Unit
@@ -335,6 +426,10 @@ private fun RemoteBuildJobCard(
                             Spacer(Modifier.width(6.dp))
                         }
                         Text(stringResource(R.string.install))
+                    }
+                } else if (canRetry) {
+                    Button(onClick = onRetry) {
+                        Text(stringResource(R.string.retry))
                     }
                 }
 

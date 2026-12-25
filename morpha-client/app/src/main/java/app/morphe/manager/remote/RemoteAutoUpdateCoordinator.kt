@@ -3,6 +3,7 @@ package app.morphe.manager.remote
 import android.app.Application
 import android.os.Build
 import android.util.Log
+import app.morphe.manager.data.room.apps.installed.InstallType
 import app.morphe.manager.data.room.apps.installed.InstalledApp
 import app.morphe.manager.data.room.apps.installed.trackingKey
 import app.morphe.manager.domain.bundles.AppPatchUpdateChecker
@@ -65,6 +66,10 @@ class RemoteAutoUpdateCoordinator(
         var submittedCount = 0
 
         for (installed in installedApps) {
+            if (installed.installType == InstallType.MOUNT) {
+                Log.d(LOG_TAG, "RemoteAutoUpdateCoordinator: skipping root-mount app ${installed.originalPackageName}")
+                continue
+            }
             val hasPatchUpdate = !patchUpdates[installed.currentPackageName].isNullOrEmpty()
             val offeredTargets = versionsByPkg[installed.originalPackageName]
                 .orEmpty()
@@ -93,6 +98,26 @@ class RemoteAutoUpdateCoordinator(
                     "RemoteAutoUpdateCoordinator: active build already exists for ${installed.originalPackageName} $chosenVersion"
                 )
                 continue
+            }
+
+            // Avoid retry storms when an identical auto-submitted build recently failed (e.g. APKPure
+            // doesn't carry the new version yet) or already succeeded and awaits user install.
+            val latest = remoteBuildRepository.getLatestForPackage(installed.originalPackageName)
+            if (latest != null && latest.version == chosenVersion) {
+                if (latest.isFailed && System.currentTimeMillis() - latest.updatedAt < FAILED_RETRY_COOLDOWN_MS) {
+                    Log.d(
+                        LOG_TAG,
+                        "RemoteAutoUpdateCoordinator: cooling down after recent failure for ${installed.originalPackageName} $chosenVersion"
+                    )
+                    continue
+                }
+                if (latest.isSucceeded && !latest.deliveryPending && latest.installedAt == null) {
+                    Log.d(
+                        LOG_TAG,
+                        "RemoteAutoUpdateCoordinator: build ${latest.jobId} already ready for ${installed.originalPackageName} $chosenVersion"
+                    )
+                    continue
+                }
             }
 
             try {
@@ -169,5 +194,9 @@ class RemoteAutoUpdateCoordinator(
                 "(reused=${response.reused}) for ${installed.originalPackageName} $targetVersion"
         )
         return true
+    }
+
+    companion object {
+        private const val FAILED_RETRY_COOLDOWN_MS = 6 * 60 * 60_000L
     }
 }

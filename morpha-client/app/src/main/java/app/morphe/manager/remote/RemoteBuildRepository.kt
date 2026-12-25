@@ -37,6 +37,9 @@ class RemoteBuildRepository(
 
     suspend fun getActiveJobs(): List<RemoteBuildJob> = jobDao.getActive()
 
+    suspend fun getLatestForPackage(packageName: String): RemoteBuildJob? =
+        jobDao.getLatestForPackage(packageName)
+
     suspend fun getPendingDelivery(): List<RemoteBuildJob> = jobDao.getPendingDelivery()
 
     suspend fun markDelivered(jobId: String) = jobDao.markDelivered(jobId)
@@ -67,10 +70,17 @@ class RemoteBuildRepository(
             targetPackageName = targetPackageName,
             autoSubmitted = autoSubmitted
         )
-        jobDao.upsert(entity.copy(deliveryPending = true))
+        val alreadyDeliveredTerminal = response.reused &&
+            existing != null &&
+            !existing.deliveryPending &&
+            response.job.isTerminal
+        val shouldDeliver = !alreadyDeliveredTerminal
+        jobDao.upsert(entity.copy(deliveryPending = shouldDeliver))
         // Persist the job before enqueuing durable observation. App startup also recovers any
         // pending row left between these operations by process death.
-        RemoteBuildWatchWorker.schedule(app)
+        if (shouldDeliver) {
+            RemoteBuildWatchWorker.schedule(app)
+        }
         return response
     }
 
