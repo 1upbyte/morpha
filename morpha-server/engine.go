@@ -4,7 +4,6 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
-	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -118,9 +117,13 @@ func newJavaEngine(ctx context.Context, c Config) (*javaEngine, error) {
 	if err := cmd.Run(); err != nil {
 		return nil, errors.New("cannot read the supplied signing certificate; check keystore type, alias and password")
 	}
-	if _, err := x509.ParseCertificate(cert.Bytes()); err != nil {
-		return nil, fmt.Errorf("invalid signing certificate: %w", err)
+	if cert.Len() == 0 {
+		return nil, errors.New("signing certificate export was empty")
 	}
+	// keytool has parsed the stored X.509 certificate. Hash its original DER: legacy Android
+	// signing certificates can have negative serial numbers that Go's TLS-oriented parser
+	// rejects. checkPrivateKey below still signs and verifies an APK and checks its embedded
+	// certificate against this fingerprint. Outbound TLS validation is unchanged.
 	jarHash, _, err := fileDigest(filepath.Join(c.SandboxRoot, strings.TrimPrefix(c.PatcherJar, "/")))
 	if err != nil {
 		return nil, err
@@ -169,6 +172,27 @@ func (e *javaEngine) checkPrivateKey(ctx context.Context) error {
 	return e.signAndVerify(ctx, input, filepath.Join(dir, "signed.apk"), "21")
 }
 
+// isSplitAPKArchive reports whether path is a ZIP archive containing split APKs
+// (such as .xapk, .apkm, or .apks) rather than a single monolithic APK.
+// Morphe's CLI uses the file extension to trigger ApkMerger.
+func isSplitAPKArchive(path string) bool {
+	r, err := zip.OpenReader(path)
+	if err != nil {
+		return false
+	}
+	defer r.Close()
+	hasNestedAPK := false
+	for _, f := range r.File {
+		if f.Name == "AndroidManifest.xml" {
+			return false
+		}
+		if strings.HasSuffix(strings.ToLower(f.Name), ".apk") {
+			hasNestedAPK = true
+		}
+	}
+	return hasNestedAPK
+}
+
 func classpathFile(cp, needle string) string {
 	for _, p := range filepath.SplitList(cp) {
 		if strings.Contains(filepath.Base(p), needle) {
@@ -180,7 +204,11 @@ func classpathFile(cp, needle string) string {
 
 func (e *javaEngine) jailed(ctx context.Context, work string, args []string, out io.Writer) error {
 	c := e.c
-	base := []string{"--config", c.SandboxConfig, "--mode", "o", "--quiet", "--disable_proc", "--chroot", c.SandboxRoot, "--cwd", "/work", "--bindmount", work + ":/work",
+	// Use --rw with --bindmount_ro <rootfs>:/ instead of --chroot so NSjail's legacy
+	// mount path skips its raw MS_REMOUNT|MS_BIND|MS_RDONLY call (which drops locked
+	// MS_NODEV/MS_RELATIME flags and fails with EPERM under rootless Podman) and lets
+	// remountPt() remount / read-only with preserved statvfs flags.
+	base := []string{"--config", c.SandboxConfig, "--mode", "o", "--quiet", "--disable_proc", "--rw", "--bindmount_ro", c.SandboxRoot + ":/", "--cwd", "/work", "--bindmount", work + ":/work",
 		"--user", "1000", "--group", "1000", "--time_limit", strconv.Itoa(c.BuildTimeoutSecs), "--max_cpus", strconv.Itoa(c.BuildCPUs),
 		"--rlimit_as", strconv.Itoa(c.BuildMemoryMB), "--rlimit_cpu", strconv.Itoa(c.BuildTimeoutSecs),
 		"--rlimit_nofile", "512", "--rlimit_nproc", "512", "--rlimit_core", "0", "--seccomp_policy", c.SandboxPolicy,
@@ -261,7 +289,11 @@ func (e *javaEngine) Patch(ctx context.Context, work string, r BuildRequest, out
 					return report, fmt.Errorf("unknown option %q for patch %q", key, p.Name)
 				}
 			}
-			selected[p.Name] = optionEntry{Enabled: true, Options: p.Options}
+			opts := p.Options
+			if opts == nil {
+				opts = map[string]json.RawMessage{}
+			}
+			selected[p.Name] = optionEntry{Enabled: true, Options: opts}
 		}
 		options = append(options, optionsBundle{Meta: def.Meta, Patches: selected})
 	}
@@ -272,7 +304,11 @@ func (e *javaEngine) Patch(ctx context.Context, work string, r BuildRequest, out
 	if err = writeRegular(filepath.Join(work, "options.json"), encoded); err != nil {
 		return report, err
 	}
-	args := append(e.javaArgs(), "patch", "/work/input.apk", "--exclusive", "--unsigned", "--out", "/work/unsigned.apk", "--result-file", "/work/report.json", "--temporary-files-path", "/work/tmp", "--save-original", "OFF", "--options-file", "/work/options.json")
+	inputPath := "/work/input.apk"
+	if _, err := os.Stat(filepath.Join(work, "input.xapk")); err == nil {
+		inputPath = "/work/input.xapk"
+	}
+	args := append(e.javaArgs(), "patch", inputPath, "--exclusive", "--unsigned", "--out", "/work/unsigned.apk", "--result-file", "/work/report.json", "--temporary-files-path", "/work/tmp", "--save-original", "OFF", "--options-file", "/work/options.json")
 	for i := range r.Bundles {
 		args = append(args, "--patches", "/work/bundle-"+strconv.Itoa(i)+".mpp")
 	}

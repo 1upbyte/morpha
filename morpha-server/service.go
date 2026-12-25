@@ -308,7 +308,11 @@ func (a *Service) build(ctx context.Context, j Job) {
 		if err != nil {
 			return err
 		}
-		if err = copyRegular(path, filepath.Join(work, "input.apk")); err != nil {
+		inputName := "input.apk"
+		if isSplitAPKArchive(path) {
+			inputName = "input.xapk"
+		}
+		if err = copyRegular(path, filepath.Join(work, inputName)); err != nil {
 			return err
 		}
 		inputs := []InputRecord{{Source: j.Request.PackageName, Version: j.Request.Version, SHA256: digest}}

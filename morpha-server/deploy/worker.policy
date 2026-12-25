@@ -2,6 +2,7 @@
 // Prevent it from changing those boundaries after NSjail sets them up.
 ERRNO(1) {
   mount, umount, pivot_root, unshare, setns,
+  fsopen, fsconfig, fsmount, fspick, open_tree, move_mount, mount_setattr,
   ptrace, process_vm_readv, process_vm_writev,
   bpf, perf_event_open, kexec_load, reboot,
   init_module, finit_module, delete_module,

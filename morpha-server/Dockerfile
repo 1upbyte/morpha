@@ -1,12 +1,12 @@
 # syntax=docker/dockerfile:1
-FROM golang:1.26-alpine AS build
+FROM docker.io/library/golang:1.26-alpine AS build
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
 COPY *.go ./
 RUN CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o /out/morpha-server .
 
-FROM ubuntu:22.04 AS tools
+FROM docker.io/library/ubuntu:22.04 AS tools
 ARG DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates curl git make g++ flex bison pkg-config \
@@ -31,12 +31,12 @@ ARG MORPHE_SHA256=75553a93e8fe8e12032a0e0ce1129191a8acd6e8198362e43dc2611214e5ea
 RUN curl -fL "https://github.com/MorpheApp/morphe-desktop/releases/download/v${MORPHE_VERSION}/morphe-desktop-${MORPHE_VERSION}-all.jar" -o /out/patcher.jar \
     && echo "${MORPHE_SHA256}  /out/patcher.jar" | sha256sum -c -
 
-FROM eclipse-temurin:21-jre-jammy AS worker-root
+FROM docker.io/library/eclipse-temurin:21-jre-jammy AS worker-root
 RUN mkdir -p /work /proc /dev /opt/morpha \
     && touch /dev/null /dev/random /dev/urandom
 COPY --from=tools /out/patcher.jar /opt/morpha/patcher.jar
 
-FROM eclipse-temurin:21-jre-jammy AS runtime
+FROM docker.io/library/eclipse-temurin:21-jre-jammy AS runtime
 RUN apt-get update && apt-get install -y --no-install-recommends libprotobuf23 libnl-route-3-200 \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd -g 10001 morpha && useradd -u 10001 -g 10001 -M -s /usr/sbin/nologin morpha \
@@ -55,8 +55,8 @@ EXPOSE 8080
 ENTRYPOINT ["/usr/local/bin/morpha-server"]
 
 # Optional integration target. None of these fixture tools/keys enter production.
-FROM eclipse-temurin:21-jdk-jammy AS fixtures
-RUN apt-get update && apt-get install -y --no-install-recommends aapt android-framework-res \
+FROM docker.io/library/eclipse-temurin:21-jdk-jammy AS fixtures
+RUN apt-get update && apt-get install -y --no-install-recommends aapt android-framework-res openssl \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /fixtures
 COPY --from=tools /out/patcher.jar /out/bcprov.jar ./
@@ -68,11 +68,16 @@ RUN javac --release 17 -cp patcher.jar FixturePatch.java \
        -validity 1 -storetype PKCS12 -keystore signing.p12 -storepass fixture-password -keypass fixture-password \
     && keytool -genkeypair -alias Morphe -dname CN=MorphaBKSFixture -keyalg RSA -keysize 2048 \
        -validity 1 -storetype BKS -keystore signing.bks -storepass fixture-password -keypass fixture-password \
-       -providerclass org.bouncycastle.jce.provider.BouncyCastleProvider -providerpath bcprov.jar
+       -providerclass org.bouncycastle.jce.provider.BouncyCastleProvider -providerpath bcprov.jar \
+    && openssl req -x509 -newkey rsa:2048 -nodes -keyout negative.key -out negative.crt \
+       -set_serial -1 -days 1 -subj /CN=MorphaNegativeSerialFixture \
+    && openssl pkcs12 -export -inkey negative.key -in negative.crt -name Morphe \
+       -out signing-negative.p12 -passout pass:fixture-password \
+    && rm negative.key negative.crt
 
 FROM runtime AS integration
 COPY --from=fixtures /fixtures/fixture.apk /fixtures/fixture.mpp /fixtures/
-COPY --from=fixtures --chown=10001:10001 /fixtures/signing.p12 /fixtures/signing.bks /secrets/
+COPY --from=fixtures --chown=10001:10001 /fixtures/signing.p12 /fixtures/signing.bks /fixtures/signing-negative.p12 /secrets/
 COPY --from=testbin /integration.test /usr/local/bin/integration.test
 ENTRYPOINT ["/usr/local/bin/integration.test"]
 

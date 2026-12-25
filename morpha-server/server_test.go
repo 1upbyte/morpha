@@ -1,6 +1,7 @@
 package main
 
 import (
+	"archive/zip"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -844,5 +845,38 @@ func TestHTTPSCertificateValidationAndProxyPrivateRejection(t *testing.T) {
 	}
 	if contacted.Load() {
 		t.Fatal("proxy was contacted before rejecting private destination")
+	}
+}
+
+func TestIsSplitAPKArchive(t *testing.T) {
+	dir := t.TempDir()
+	makeZip := func(name string, entries ...string) string {
+		p := filepath.Join(dir, name)
+		f, err := os.Create(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := zip.NewWriter(f)
+		for _, e := range entries {
+			if _, err := w.Create(e); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	if isSplitAPKArchive(makeZip("single.apk", "AndroidManifest.xml", "classes.dex")) {
+		t.Fatal("monolithic APK misclassified as split archive")
+	}
+	if !isSplitAPKArchive(makeZip("bundle.bin", "manifest.json", "base.apk", "config.arm64_v8a.apk")) {
+		t.Fatal("split XAPK not detected")
+	}
+	if isSplitAPKArchive(makeZip("other.zip", "readme.txt")) {
+		t.Fatal("non-APK ZIP misclassified as split archive")
 	}
 }

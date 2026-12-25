@@ -21,7 +21,7 @@ import (
 // Only this test supplies a synthetic resolver/dialer; production always
 // resolves public destinations and has no private-download bypass setting.
 func TestRealSandboxPipeline(t *testing.T) {
-	for _, storeType := range []string{"PKCS12", "BKS"} {
+	for _, storeType := range []string{"PKCS12", "BKS", "PKCS12-negative-serial"} {
 		t.Run(storeType, func(t *testing.T) {
 			c := defaults()
 			c.DataDir = t.TempDir()
@@ -29,6 +29,10 @@ func TestRealSandboxPipeline(t *testing.T) {
 			c.KeystoreType = storeType
 			if storeType == "BKS" {
 				c.Keystore = "/secrets/signing.bks"
+			}
+			if storeType == "PKCS12-negative-serial" {
+				c.Keystore = "/secrets/signing-negative.p12"
+				c.KeystoreType = "PKCS12"
 			}
 			c.KeystorePassword = "fixture-password"
 			c.KeyPassword = "fixture-password"
