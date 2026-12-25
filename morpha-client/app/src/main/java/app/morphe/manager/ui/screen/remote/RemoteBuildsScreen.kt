@@ -23,6 +23,7 @@ import app.morphe.manager.ui.viewmodel.InstallViewModel
 import app.morphe.manager.ui.viewmodel.RemoteBuildsViewModel
 import com.composables.icons.materialsymbols.MaterialSymbols
 import com.composables.icons.materialsymbols.rounded.*
+import kotlinx.coroutines.launch
 import org.koin.androidx.compose.koinViewModel
 
 @Composable
@@ -36,6 +37,7 @@ fun RemoteBuildsScreen(
     val jobs by viewModel.jobs.collectAsStateWithLifecycle()
     val signingCompatByJobId by viewModel.signingCompatByJobId.collectAsStateWithLifecycle()
     val isServerConfigured by viewModel.isServerConfiguredFlow.collectAsStateWithLifecycle()
+    val coroutineScope = rememberCoroutineScope()
     val installState = installViewModel.installState
     val installStateAtOpen = remember { installState }
     var installConflict by remember { mutableStateOf<InstallViewModel.InstallState.Conflict?>(null) }
@@ -302,8 +304,16 @@ fun RemoteBuildsScreen(
                                 signingCompat = signingCompatByJobId[job.jobId],
                                 busy = viewModel.busyJobId == job.jobId,
                                 canRetry = viewModel.canRetry(job),
-                                onReconnect = { onReconnect(viewModel.buildReconnectParams(job)) },
-                                onRetry = { onReconnect(viewModel.buildRetryParams(job)) },
+                                onReconnect = {
+                                    coroutineScope.launch {
+                                        onReconnect(viewModel.buildReconnectParams(job))
+                                    }
+                                },
+                                onRetry = {
+                                    coroutineScope.launch {
+                                        onReconnect(viewModel.buildRetryParams(job))
+                                    }
+                                },
                                 onInstall = { viewModel.downloadAndInstall(job, installViewModel) },
                                 onViewLogs = { viewModel.openLogs(job.jobId) },
                                 onDelete = { viewModel.deleteLocalRecord(job.jobId) }

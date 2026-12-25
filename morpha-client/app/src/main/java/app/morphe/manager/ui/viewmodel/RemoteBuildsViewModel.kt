@@ -8,6 +8,7 @@ import androidx.lifecycle.viewModelScope
 import app.morphe.manager.data.room.remote.RemoteBuildJob
 import app.morphe.manager.domain.repository.InstalledAppRepository
 import app.morphe.manager.domain.repository.PatchBundleRepository
+import app.morphe.manager.domain.repository.PatchOptionsRepository
 import app.morphe.manager.remote.RemoteBuildRepository
 import app.morphe.manager.remote.RemoteBuildResult
 import app.morphe.manager.remote.RemoteCredentialsStore
@@ -18,6 +19,7 @@ import app.morphe.manager.ui.model.SelectedApp
 import app.morphe.manager.ui.model.navigation.Patcher
 import app.morphe.manager.ui.model.patchDeclaresPackageName
 import app.morphe.manager.ui.model.producesClone
+import app.morphe.manager.util.Options
 import app.morphe.manager.util.PM
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -38,6 +40,7 @@ class RemoteBuildsViewModel(
     private val signingChecker: RemoteSigningChecker,
     private val installedAppRepository: InstalledAppRepository,
     private val patchBundleRepository: PatchBundleRepository,
+    private val patchOptionsRepository: PatchOptionsRepository,
     private val pm: PM
 ) : ViewModel() {
 
@@ -135,9 +138,22 @@ class RemoteBuildsViewModel(
         return signingChecker.checkInstalledCompatibility(targetPkg, cert)
     }
 
-    fun buildReconnectParams(job: RemoteBuildJob): Patcher.ViewModelParams {
+    private suspend fun loadSavedOptions(job: RemoteBuildJob): Options = withContext(Dispatchers.IO) {
+        val bundlePatches = patchBundleRepository.allBundlesInfoFlow.first()
+            .mapValues { (_, info) -> info.patches.associateBy { it.name } }
+        val targetKey = job.targetPackageName?.takeIf { it.isNotBlank() } ?: job.packageName
+        patchOptionsRepository.getAllOptionsForPackage(targetKey, bundlePatches)
+            .ifEmpty {
+                if (targetKey != job.packageName) {
+                    patchOptionsRepository.getAllOptionsForPackage(job.packageName, bundlePatches)
+                } else emptyMap()
+            }
+    }
+
+    suspend fun buildReconnectParams(job: RemoteBuildJob): Patcher.ViewModelParams {
         val selected = remoteBuildRepository.decodeSelectedPatches(job)
         val scope = remoteBuildRepository.decodeSourceScope(job)
+        val options = loadSavedOptions(job)
         return Patcher.ViewModelParams(
             selectedApp = SelectedApp.Remote(
                 packageName = job.packageName,
@@ -145,7 +161,7 @@ class RemoteBuildsViewModel(
                 existingJobId = job.jobId
             ),
             selectedPatches = selected,
-            options = emptyMap(),
+            options = options,
             selectedByHand = job.selectedByHand,
             sourceScope = scope,
             targetPackageName = job.targetPackageName
@@ -155,9 +171,10 @@ class RemoteBuildsViewModel(
     fun canRetry(job: RemoteBuildJob): Boolean =
         (job.isFailed || job.isExpired) && remoteBuildRepository.decodeSelectedPatches(job).isNotEmpty()
 
-    fun buildRetryParams(job: RemoteBuildJob): Patcher.ViewModelParams {
+    suspend fun buildRetryParams(job: RemoteBuildJob): Patcher.ViewModelParams {
         val selected = remoteBuildRepository.decodeSelectedPatches(job)
         val scope = remoteBuildRepository.decodeSourceScope(job)
+        val options = loadSavedOptions(job)
         return Patcher.ViewModelParams(
             selectedApp = SelectedApp.Remote(
                 packageName = job.packageName,
@@ -165,7 +182,7 @@ class RemoteBuildsViewModel(
                 existingJobId = null
             ),
             selectedPatches = selected,
-            options = emptyMap(),
+            options = options,
             selectedByHand = job.selectedByHand,
             sourceScope = scope,
             targetPackageName = job.targetPackageName

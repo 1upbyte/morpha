@@ -22,6 +22,7 @@ import androidx.lifecycle.viewModelScope
 import app.morphe.manager.R
 import app.morphe.manager.data.room.apps.installed.InstallType
 import app.morphe.manager.data.room.apps.installed.InstalledApp
+import app.morphe.manager.data.room.apps.installed.trackingKey
 import app.morphe.manager.domain.apk.InstalledPatchState
 import app.morphe.manager.domain.apk.LocalApkSources
 import app.morphe.manager.domain.apk.canRemoveTrackedRecord
@@ -494,7 +495,7 @@ class InstalledAppInfoViewModel(
                     // Options are stored under the selection key, which is suffixed on duplicate names
                     entries = patchEntries(
                         keys = patchInfos.map { it.name } + missingNames,
-                        options = optionsRepository.getDisplayedOptions(app.originalPackageName, bundleUid),
+                        options = optionsRepository.getDisplayedOptions(app.trackingKey, bundleUid),
                         displayName = displayNames::get,
                         dimmed = missingNames.toSet()::contains
                     )

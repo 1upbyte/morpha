@@ -99,6 +99,9 @@ interface RemoteBuildJobDao {
     @Query("UPDATE remote_build_jobs SET installed_at = :installedAt, updated_at = :installedAt WHERE job_id = :jobId")
     suspend fun markInstalled(jobId: String, installedAt: Long = System.currentTimeMillis())
 
+    @Query("SELECT DISTINCT signing_cert_sha256 FROM remote_build_jobs WHERE signing_cert_sha256 IS NOT NULL AND signing_cert_sha256 != ''")
+    suspend fun getKnownSigningCerts(): List<String>
+
     @Query("DELETE FROM remote_build_jobs WHERE job_id = :jobId")
     suspend fun delete(jobId: String)
 }

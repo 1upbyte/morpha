@@ -142,6 +142,7 @@ class PatchFlow(
     private val app: Application,
     private val messages: UserMessages,
     private val patchBundleRepository: PatchBundleRepository,
+    private val installedAppRepository: InstalledAppRepository,
     private val sourceMuteRepository: SourceMuteRepository,
     private val savedConfiguration: SavedPatchConfiguration,
     private val prefs: PreferencesManager,
@@ -418,21 +419,27 @@ class PatchFlow(
         current: PatchFlowSession,
         allowFallback: Boolean
     ) {
+        val scopedVersions = current.bundleUid?.let { uid ->
+            current.compatibleVersions.filter { it.bundleUid == uid }.ifEmpty { current.compatibleVersions }
+        } ?: current.compatibleVersions
         val targetVersion = current.requestedVersion
             ?: current.selectedVersion?.target?.version
-            ?: current.compatibleVersions.firstOrNull()?.target?.version
+            ?: scopedVersions.firstOrNull()?.target?.version
             ?: ""
         if (targetVersion.isBlank()) {
             messages.show("No compatible app version is declared by the selected patch sources.")
             endRun()
             return
         }
-        val targetEntry = current.compatibleVersions.firstOrNull { it.target.version == targetVersion }
+        val targetEntry = scopedVersions.firstOrNull { it.target.version == targetVersion }
             ?: current.selectedVersion
         val versionCode = targetEntry?.abiBuild(Build.SUPPORTED_ABIS)?.versionCode?.toLong()
         val fallbackVersions = if (allowFallback) {
             val installedVer = current.installedVersion
-            current.compatibleVersions
+                ?: withContext(Dispatchers.IO) {
+                    installedAppRepository.get(current.repatchPackageName ?: packageName)?.version
+                }
+            scopedVersions
                 .asSequence()
                 .filter { !it.target.isExperimental }
                 .mapNotNull { it.target.version }

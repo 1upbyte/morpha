@@ -55,6 +55,7 @@ import app.morphe.manager.patcher.patch.PatchSourceRef
 import app.morphe.manager.patcher.patch.installerTypeFor
 import app.morphe.manager.patcher.worker.PatcherWorker
 import app.morphe.manager.remote.RemoteBuildResult
+import app.morphe.manager.remote.RemoteSigningChecker
 import app.morphe.manager.remote.SigningCompatibility
 import app.morphe.manager.service.ForegroundWork
 import app.morphe.manager.ui.model.*
@@ -112,6 +113,7 @@ class PatcherViewModel(
     private val installerManager: InstallerManager,
     private val appLinksManager: AppLinksManager,
     private val foregroundWork: ForegroundWork,
+    private val signingChecker: RemoteSigningChecker,
     updateDelivery: UpdateNotificationDelivery,
     private val savedStateHandle: SavedStateHandle
 ) : ViewModel(), StepProgressProvider {
@@ -1101,7 +1103,29 @@ class PatcherViewModel(
                                 // install started from it records over this
                                 runCatching { recordFinishedBuild() }
                                     .onFailure { Log.w(PATCHER_LOG_TAG, "Failed to record the patched app", it) }
+                                // Recompute signing compatibility from the built APK if in-memory
+                                // state was lost across process death so auto-install never
+                                // silently uninstalls an incompatible install and wipes app data.
+                                val recoveredMismatch = if (signingMismatch == null &&
+                                    input.selectedApp is SelectedApp.Remote &&
+                                    outputFile.isFile
+                                ) {
+                                    runCatching {
+                                        val targetPkg = pm.getPackageInfo(outputFile)?.packageName
+                                            ?: remoteBuildResult?.packageName
+                                            ?: packageName
+                                        val certSha256 = pm.getApkFileSignatureHashes(outputFile).firstOrNull()
+                                            ?: remoteBuildResult?.signingCertificateSha256
+                                        certSha256?.let {
+                                            signingChecker.checkInstalledCompatibility(targetPkg, it)
+                                                as? SigningCompatibility.Mismatch
+                                        }
+                                    }.getOrNull()
+                                } else null
                                 withContext(Dispatchers.Main) {
+                                    if (recoveredMismatch != null && signingMismatch == null) {
+                                        signingMismatch = recoveredMismatch
+                                    }
                                     if (!usingMountInstall) cleanupTemporaryInput()
                                     patchingCompletedAt = System.currentTimeMillis()
                                     patchingCompletedInForeground = _patcherSucceeded.subscriptionCount.value > 0

@@ -274,4 +274,17 @@ class MorphaRemoteClientTest {
         assertFalse("badFloat" in encoded)
         assertFalse("badDouble" in encoded)
     }
+
+    @Test
+    fun `encodePatchOptions rejects phone-local file paths early`() {
+        val err1 = assertFailsWith<IllegalArgumentException> {
+            encodePatchOptions(mapOf("customIcon" to "/storage/emulated/0/Download/icon"))
+        }
+        assertTrue(err1.message.orEmpty().contains("morpha-server cannot access"))
+
+        val err2 = assertFailsWith<IllegalArgumentException> {
+            encodePatchOptions(mapOf("customHeader" to "content://com.android.externalstorage/icon.png"))
+        }
+        assertTrue(err2.message.orEmpty().contains("customHeader"))
+    }
 }

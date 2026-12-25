@@ -10,6 +10,7 @@ import android.content.pm.PackageInfo
 import android.util.Log
 import app.morphe.manager.data.room.apps.installed.InstallType
 import app.morphe.manager.data.room.apps.installed.InstalledApp
+import app.morphe.manager.data.room.remote.RemoteBuildJobDao
 import app.morphe.manager.domain.installer.RootInstaller
 import app.morphe.manager.domain.manager.KeystoreManager
 import app.morphe.manager.domain.repository.InstalledAppRepository
@@ -175,6 +176,7 @@ class LocalApkSources(
     private val patchBundleRepository: PatchBundleRepository,
     private val appDataResolver: AppDataResolver,
     private val keystoreManager: KeystoreManager,
+    private val remoteBuildJobDao: RemoteBuildJobDao,
     private val rootInstaller: RootInstaller,
     private val pm: PM
 ) {
@@ -183,6 +185,21 @@ class LocalApkSources(
     private val binderQuerySemaphore = Semaphore(4)
 
     private data class CachedSnapshot(val fingerprint: String, val snapshot: TrackedAppSnapshot)
+
+    /**
+     * SHA-256 fingerprints of every certificate Morpha signs with, including both the local
+     * keystore (if any) and the remote morpha-server signing certificates observed on completed
+     * builds. Without the remote certs, Shizuku/Root/Custom-installer builds turn "Unverified"
+     * as soon as saved patched APKs are disabled or cleared.
+     */
+    private suspend fun knownSigningCertificateHashes(): Set<String> {
+        val local = keystoreManager.signingCertificateHashes()
+        val remote = runCatching {
+            remoteBuildJobDao.getKnownSigningCerts()
+                .mapNotNull { it.trim().lowercase().takeIf(String::isNotEmpty) }
+        }.getOrDefault(emptyList())
+        return if (remote.isEmpty()) local else local + remote
+    }
 
     /** The original APK kept after a previous patch, or null when there is none on disk. */
     suspend fun saved(packageName: String): SavedApkInfo? = try {
@@ -273,7 +290,7 @@ class LocalApkSources(
      */
     suspend fun isPatchedApk(apk: File, packageName: String): Boolean = withContext(Dispatchers.IO) {
         if (installedAppRepository.get(packageName).isRenamedByPatch) return@withContext true
-        val signingHashes = keystoreManager.signingCertificateHashes()
+        val signingHashes = knownSigningCertificateHashes()
         pm.getApkFileSignatureHashes(apk).any { it in signingHashes }
     }
 
@@ -301,7 +318,7 @@ class LocalApkSources(
         val installer = installedPackageInfo?.let {
             pm.getInstallerPackageName(app.currentPackageName)
         }
-        val signingHashes = keystoreManager.signingCertificateHashes()
+        val signingHashes = knownSigningCertificateHashes()
         val mounted = mountState(app, installedPackageInfo)
         val fingerprint = trackedAppFingerprint(app, installedPackageInfo, installer, signingHashes, mounted)
         cachedSnapshot(app.currentPackageName, fingerprint)?.let { return@withContext it }
@@ -521,7 +538,7 @@ class LocalApkSources(
         val installedHashes = pm.getInstalledSignatureHashes(packageName)
 
         // Morphe's signature identifies its own output even when nothing was kept to compare against
-        if (installedHashes.any { it in keystoreManager.signingCertificateHashes() }) {
+        if (installedHashes.any { it in knownSigningCertificateHashes() }) {
             return InstalledPatchState.Patched
         }
 

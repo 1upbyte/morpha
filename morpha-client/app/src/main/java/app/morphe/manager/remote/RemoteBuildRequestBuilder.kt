@@ -165,9 +165,34 @@ internal fun encodePatchOptions(raw: Map<String, Any?>?): Map<String, JsonElemen
     val out = linkedMapOf<String, JsonElement>()
     raw.entries.sortedBy { it.key }.forEach { (key, value) ->
         if (key.isBlank() || value == null) return@forEach
+        rejectPhoneLocalPathOption(key, value)
         toJsonElement(value)?.let { out[key] = it }
     }
     return out
+}
+
+private val phoneLocalPathPrefixes = listOf(
+    "/storage/",
+    "/sdcard/",
+    "/mnt/sdcard/",
+    "/data/user/",
+    "/data/data/",
+    "content://"
+)
+
+private fun rejectPhoneLocalPathOption(key: String, value: Any?) {
+    when (value) {
+        is String -> {
+            val trimmed = value.trim()
+            if (phoneLocalPathPrefixes.any { trimmed.startsWith(it, ignoreCase = true) }) {
+                throw IllegalArgumentException(
+                    "Patch option '$key' points to a file on your phone ($trimmed), which morpha-server cannot access during remote builds. Clear that file option or use a preset/default value."
+                )
+            }
+        }
+        is Iterable<*> -> value.forEach { rejectPhoneLocalPathOption(key, it) }
+        is Array<*> -> value.forEach { rejectPhoneLocalPathOption(key, it) }
+    }
 }
 
 internal fun toJsonElement(value: Any?): JsonElement? = when (value) {

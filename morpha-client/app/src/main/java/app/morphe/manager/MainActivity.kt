@@ -698,7 +698,14 @@ private fun MorpheManager(vm: MainViewModel) {
                     onStartTour = startOnboardingTour,
                     onDeclineTour = declineOnboardingTour,
                     onChangePatches = {
-                        leavePatcher()
+                        patcherViewModel.stopCompletionSound()
+                        patcherBackgroundSpeed.floatValue = 1f
+                        patchingCompleted.value = false
+                        // Pop all the way to HomeScreen so the ExpertMode dialog hosted there is
+                        // immediately visible even when Patcher was opened from RemoteBuildsScreen.
+                        if (!navController.popBackStack(HomeScreen, inclusive = false)) {
+                            navController.popBackStack()
+                        }
                         homeViewModel.patchFlow.reopenPatchSelection(params)
                     },
                     onOpenGames = openGames
