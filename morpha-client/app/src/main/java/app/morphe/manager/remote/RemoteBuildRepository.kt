@@ -158,8 +158,11 @@ class RemoteBuildRepository(
         val existing = jobDao.getById(jobId)
         existing?.localApkPath?.let { path ->
             runCatching { File(path).delete() }
+            runCatching { File("$path.part").delete() }
         }
-        runCatching { localApkFileFor(jobId).delete() }
+        val canonical = localApkFileFor(jobId)
+        runCatching { canonical.delete() }
+        runCatching { File("${canonical.path}.part").delete() }
         jobDao.delete(jobId)
     }
 

@@ -138,6 +138,11 @@ class MorphaRemoteClientTest {
                     val range = ex.requestHeaders.getFirst("Range")
                     if (range != null && range.startsWith("bytes=")) {
                         val start = range.removePrefix("bytes=").substringBefore('-').toInt()
+                        if (start >= sampleApkBytes.size) {
+                            ex.sendResponseHeaders(416, -1)
+                            ex.close()
+                            return@createContext
+                        }
                         val slice = sampleApkBytes.copyOfRange(start, sampleApkBytes.size)
                         ex.sendResponseHeaders(206, slice.size.toLong())
                         ex.responseBody.use { it.write(slice) }
@@ -237,6 +242,12 @@ class MorphaRemoteClientTest {
 
             val downloaded = client.downloadApk(jobId, dest, sampleApkSha256)
             assertEquals(sampleApkBytes.toList(), downloaded.readBytes().toList())
+
+            // Corrupt/oversized .part file triggers HTTP 416 -> auto-retries cleanly from byte 0.
+            val staleDest = dir.resolve("stale.apk")
+            dir.resolve("stale.apk.part").writeBytes(ByteArray(sampleApkBytes.size + 64) { 0x42 })
+            val recovered = client.downloadApk(jobId, staleDest, sampleApkSha256)
+            assertEquals(sampleApkBytes.toList(), recovered.readBytes().toList())
 
             val badDest = dir.resolve("bad.apk")
             assertFailsWith<IOException> {

@@ -246,6 +246,14 @@ class PatcherWorker(
             var lastStage = ""
             val totalRequestedPatches = args.selectedPatches.values.sumOf { it.size }
             var reportedCompletedPatches = 0
+            var reportedDecodePrep = false
+
+            fun isHarmlessCliBoilerplateWarning(trimmed: String): Boolean =
+                trimmed.startsWith("WARN: Morphe data root falling back") ||
+                    trimmed.startsWith("WARN: Options file is out of date") ||
+                    trimmed.startsWith("WARN: Use --options-update") ||
+                    (trimmed.startsWith("WARN:  ") && trimmed.contains(" has new options:")) ||
+                    trimmed.startsWith("WARN:   Use --options-update")
 
             suspend fun drainRemoteLogs(jobId: String) {
                 runCatching {
@@ -258,18 +266,56 @@ class PatcherWorker(
                                 when {
                                     trimmed.startsWith("ERROR:") || trimmed.startsWith("SEVERE:") ->
                                         args.logger.error("[server] $line")
-                                    trimmed.startsWith("WARN:") || trimmed.startsWith("WARNING:") ->
+                                    (trimmed.startsWith("WARN:") || trimmed.startsWith("WARNING:")) &&
+                                        !isHarmlessCliBoilerplateWarning(trimmed) ->
                                         args.logger.warn("[server] $line")
                                     trimmed.startsWith("DEBUG:") ->
                                         args.logger.trace("[server] $line")
                                     else ->
                                         args.logger.info("[server] $line")
                                 }
-                                val isPatchDone = trimmed.startsWith("INFO: Applied:") ||
-                                    (trimmed.startsWith("INFO: ") && trimmed.endsWith(" succeeded"))
-                                if (isPatchDone && reportedCompletedPatches < totalRequestedPatches) {
-                                    reportedCompletedPatches++
-                                    args.onPatchCompleted()
+                                // Map Morphe CLI milestones to PatcherTask progress so the UI
+                                // progress ring advances smoothly instead of jumping at completion.
+                                when {
+                                    trimmed.startsWith("INFO: Building instruction indexes") -> {
+                                        args.onTaskProgress(PatcherTask.DECODING_DEX, 1, 1)
+                                        args.onTaskProgress(PatcherTask.INDEXING_CLASSES, 1, 1)
+                                    }
+                                    trimmed.startsWith("INFO: Decoding resources") ||
+                                        trimmed.startsWith("INFO: Decoding all resources") -> {
+                                        args.onTaskProgress(PatcherTask.EXTRACTING_RESOURCES, 1, 1)
+                                        args.onTaskProgress(PatcherTask.DECODING_RESOURCES, 1, 1)
+                                        reportedDecodePrep = true
+                                    }
+                                    trimmed.startsWith("INFO: Applied:") ||
+                                        (trimmed.startsWith("INFO: ") && trimmed.endsWith(" succeeded")) -> {
+                                        if (!reportedDecodePrep) {
+                                            args.onTaskProgress(PatcherTask.DECODING_DEX, 1, 1)
+                                            args.onTaskProgress(PatcherTask.EXTRACTING_RESOURCES, 1, 1)
+                                            args.onTaskProgress(PatcherTask.DECODING_RESOURCES, 1, 1)
+                                            args.onTaskProgress(PatcherTask.INDEXING_CLASSES, 1, 1)
+                                            reportedDecodePrep = true
+                                        }
+                                        if (reportedCompletedPatches < totalRequestedPatches) {
+                                            reportedCompletedPatches++
+                                            args.onPatchCompleted()
+                                        }
+                                    }
+                                    trimmed.startsWith("INFO: Rebuilding APK") -> {
+                                        advanceToRank(3, "Rebuilding APK on remote builder")
+                                    }
+                                    trimmed.startsWith("INFO: Compiling patched dex") -> {
+                                        advanceToRank(3, "Compiling DEX on remote builder")
+                                        args.onTaskProgress(PatcherTask.COMPILING_DEX, 1, 1)
+                                    }
+                                    trimmed.startsWith("INFO: Compiling modified resources") -> {
+                                        advanceToRank(3, "Compiling resources on remote builder")
+                                        args.onTaskProgress(PatcherTask.COMPILING_RESOURCES, 1, 1)
+                                    }
+                                    trimmed.startsWith("INFO: Writing resource APK") ||
+                                        trimmed.startsWith("INFO: Saved to /work/unsigned.apk") -> {
+                                        args.onTaskProgress(PatcherTask.WRITING_APK, 1, 1)
+                                    }
                                 }
                             }
                         }

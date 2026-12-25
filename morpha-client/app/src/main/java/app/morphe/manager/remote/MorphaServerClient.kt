@@ -175,61 +175,73 @@ class MorphaServerClient(
 
         targetFile.parentFile?.mkdirs()
         val partFile = File(targetFile.parentFile, "${targetFile.name}.part")
-        val existingBytes = if (partFile.isFile) partFile.length() else 0L
 
-        val reqBuilder = Request.Builder()
-            .url("${endpoint.baseUrl}/v1/builds/$jobId/apk")
-            .header("Authorization", "Bearer ${endpoint.token}")
-            .get()
-        if (existingBytes > 0L) {
-            reqBuilder.header("Range", "bytes=$existingBytes-")
-            reqBuilder.header("If-Range", "\"$normalizedExpected\"")
-        }
+        for (attempt in 0..1) {
+            val existingBytes = if (partFile.isFile) partFile.length() else 0L
 
-        downloadClient.newCall(reqBuilder.build()).execute().use { resp ->
-            when (resp.code) {
-                200, 206 -> {
-                    val append = resp.code == 206 && existingBytes > 0L
-                    val body = resp.body ?: throw IOException("Empty APK response body")
-                    val contentLength = body.contentLength().takeIf { it >= 0L }
-                    val totalBytes = contentLength?.let { if (append) existingBytes + it else it }
-                    var written = if (append) existingBytes else 0L
-                    onProgress(written, totalBytes)
+            val reqBuilder = Request.Builder()
+                .url("${endpoint.baseUrl}/v1/builds/$jobId/apk")
+                .header("Authorization", "Bearer ${endpoint.token}")
+                .get()
+            if (existingBytes > 0L) {
+                reqBuilder.header("Range", "bytes=$existingBytes-")
+                reqBuilder.header("If-Range", "\"$normalizedExpected\"")
+            }
 
-                    body.byteStream().use { input ->
-                        FileOutputStream(partFile, append).use { output ->
-                            val buffer = ByteArray(64 * 1024)
-                            while (true) {
-                                val read = input.read(buffer)
-                                if (read < 0) break
-                                output.write(buffer, 0, read)
-                                written += read
-                                onProgress(written, totalBytes)
+            var retryClean = false
+            downloadClient.newCall(reqBuilder.build()).execute().use { resp ->
+                when (resp.code) {
+                    200, 206 -> {
+                        val append = resp.code == 206 && existingBytes > 0L
+                        val body = resp.body ?: throw IOException("Empty APK response body")
+                        val contentLength = body.contentLength().takeIf { it >= 0L }
+                        val totalBytes = contentLength?.let { if (append) existingBytes + it else it }
+                        var written = if (append) existingBytes else 0L
+                        onProgress(written, totalBytes)
+
+                        body.byteStream().use { input ->
+                            FileOutputStream(partFile, append).use { output ->
+                                val buffer = ByteArray(64 * 1024)
+                                while (true) {
+                                    val read = input.read(buffer)
+                                    if (read < 0) break
+                                    output.write(buffer, 0, read)
+                                    written += read
+                                    onProgress(written, totalBytes)
+                                }
+                                output.fd.sync()
                             }
-                            output.fd.sync()
                         }
                     }
+                    416 -> {
+                        // Range past end; verify whether the partial file is already complete,
+                        // otherwise wipe the stale/corrupt .part file and retry cleanly from 0.
+                        if (!partFile.isFile) throw parseApiError(resp.code, resp.body?.string())
+                        if (sha256File(partFile) != normalizedExpected && attempt == 0) {
+                            partFile.delete()
+                            retryClean = true
+                        }
+                    }
+                    else -> throw parseApiError(resp.code, resp.body?.string())
                 }
-                416 -> {
-                    // Range past end; verify whether the partial file is already complete.
-                    if (!partFile.isFile) throw parseApiError(resp.code, resp.body?.string())
-                }
-                else -> throw parseApiError(resp.code, resp.body?.string())
             }
-        }
+            if (retryClean) continue
 
-        val actualDigest = sha256File(partFile)
-        if (actualDigest != normalizedExpected) {
-            partFile.delete()
-            throw IOException("Downloaded APK SHA-256 mismatch (expected $normalizedExpected, got $actualDigest)")
-        }
+            val actualDigest = sha256File(partFile)
+            if (actualDigest != normalizedExpected) {
+                partFile.delete()
+                if (existingBytes > 0L && attempt == 0) continue
+                throw IOException("Downloaded APK SHA-256 mismatch (expected $normalizedExpected, got $actualDigest)")
+            }
 
-        if (targetFile.exists()) targetFile.delete()
-        if (!partFile.renameTo(targetFile)) {
-            partFile.copyTo(targetFile, overwrite = true)
-            partFile.delete()
+            if (targetFile.exists()) targetFile.delete()
+            if (!partFile.renameTo(targetFile)) {
+                partFile.copyTo(targetFile, overwrite = true)
+                partFile.delete()
+            }
+            return@withEndpoint targetFile
         }
-        targetFile
+        throw IOException("Failed to download signed APK after clean retry")
     }
 
     private suspend fun <T> withEndpoint(block: (RemoteServerEndpoint) -> T): T =
