@@ -237,13 +237,6 @@ class RemoteBuildsViewModel(
         ignoreSigningWarning: Boolean = false
     ) {
         if (busyJobId != null) return
-        if (!ignoreSigningWarning) {
-            val compat = signingCompatibility(job)
-            if (compat is SigningCompatibility.Mismatch) {
-                signingWarning = job to compat
-                return
-            }
-        }
         signingWarning = null
         actionError = null
         actionNotice = null
@@ -251,6 +244,13 @@ class RemoteBuildsViewModel(
         viewModelScope.launch {
             var installStarted = false
             try {
+                if (!ignoreSigningWarning) {
+                    val compat = withContext(Dispatchers.IO) { signingCompatibility(job) }
+                    if (compat is SigningCompatibility.Mismatch) {
+                        signingWarning = job to compat
+                        return@launch
+                    }
+                }
                 // Reuse already-downloaded, SHA-256-verified local APK so installing works offline
                 // and even after morpha-server expires the remote output.
                 val expectedSha = decodeResult(job)?.sha256
@@ -271,10 +271,11 @@ class RemoteBuildsViewModel(
                 }
                 val pkgInfo = withContext(Dispatchers.IO) { pm.getPackageInfo(apkFile) }
                 val outputPkg = pkgInfo?.packageName ?: decodeResult(job)?.packageName ?: job.packageName
+                val actualVersion = pkgInfo?.versionName?.takeIf { it.isNotBlank() } ?: displayVersion(job)
                 val selected = remoteBuildRepository.decodeSelectedPatches(job)
                 val bundles = patchBundleRepository.scopedBundleInfoFlow(
                     packageName = job.packageName,
-                    version = job.version,
+                    version = actualVersion,
                     versionCode = null
                 ).first()
                 installStarted = true
@@ -295,7 +296,7 @@ class RemoteBuildsViewModel(
                                 currentPackageName = targetPkg,
                                 originalPackageName = job.packageName,
                                 isClone = isClone,
-                                version = job.version,
+                                version = actualVersion,
                                 installType = installType,
                                 patchSelection = selected
                             )

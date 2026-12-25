@@ -21,6 +21,7 @@ import android.util.Log
 import androidx.activity.result.ActivityResult
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.autoSaver
 import androidx.compose.runtime.setValue
@@ -503,8 +504,13 @@ class PatcherViewModel(
 
     // What the worker patches with, short of the patches the user agreed to go on without
     private var runSelection by mutableStateOf(input.selectedPatches)
+    private var remoteTotalPatches by mutableIntStateOf(0)
 
-    val patchCount get() = runSelection.values.sumOf { it.size }
+    val patchCount
+        get() = runSelection.values.sumOf { it.size }
+            .takeIf { it > 0 }
+            ?: remoteBuildResult?.appliedPatches?.size
+            ?: remoteTotalPatches
 
     private val restoredProgress: Bundle? = savedStateHandle[KEY_PROGRESS]
 
@@ -668,6 +674,14 @@ class PatcherViewModel(
 
     /** The preflight checks themselves. False when one of them put a question on screen. */
     private suspend fun preflight(): Boolean {
+        // When reconnecting to an already-submitted remote job (including one synced from another
+        // device), skip local patch-existence checks and attach straight to the server job.
+        if (selectedApp is SelectedApp.Remote && !selectedApp.existingJobId.isNullOrBlank()) {
+            patchSourcesForLog = collectSelectedBundleMetadata()
+            startWorker(appliedOptions)
+            return true
+        }
+
         // Checked by name alone: a source that is gone, or one that dropped every patch picked
         // from it, is exactly the case a fallback to the picked names would hide
         val scopedBundles = scopedBundles()
@@ -1034,10 +1048,24 @@ class PatcherViewModel(
                     remoteJobId = id
                 }
             },
+            onRemoteTotalPatches = { total ->
+                viewModelScope.launch(Dispatchers.Main) {
+                    if (total > 0) {
+                        remoteTotalPatches = total
+                        if (patchRun.totalPatches == 0) {
+                            patchRun.totalPatches = total
+                        }
+                    }
+                }
+            },
             onRemoteBuildResult = { result, compat ->
                 viewModelScope.launch(Dispatchers.Main) {
                     remoteBuildResult = result
                     signingMismatch = compat as? SigningCompatibility.Mismatch
+                    if (result.appliedPatches.isNotEmpty() && patchRun.totalPatches == 0) {
+                        remoteTotalPatches = result.appliedPatches.size
+                        patchRun.totalPatches = result.appliedPatches.size
+                    }
                 }
             }
         )

@@ -95,6 +95,7 @@ class PatcherWorker(
         val selectedByHand: Boolean = false,
         val targetPackageName: String? = null,
         val onRemoteJobId: (String) -> Unit = {},
+        val onRemoteTotalPatches: (Int) -> Unit = {},
         val onRemoteBuildResult: (RemoteBuildResult, SigningCompatibility) -> Unit = { _, _ -> }
     ) {
         val packageName get() = input.packageName
@@ -245,6 +246,11 @@ class PatcherWorker(
             var logOffset = 0L
             var lastStage = ""
             val totalRequestedPatches = args.selectedPatches.values.sumOf { it.size }
+                .takeIf { it > 0 }
+                ?: initialJob.request.patchBundles.sumOf { it.patches.size }
+            if (totalRequestedPatches > 0) {
+                args.onRemoteTotalPatches(totalRequestedPatches)
+            }
             var reportedCompletedPatches = 0
             var reportedDecodePrep = false
 

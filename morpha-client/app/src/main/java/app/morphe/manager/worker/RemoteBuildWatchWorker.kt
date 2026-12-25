@@ -150,11 +150,12 @@ class RemoteBuildWatchWorker(
         if (tracked.autoSubmitted && prefs.remoteAutoBuildEnabled.get()) {
             val installedType = trySilentBackgroundInstall(apkFile, outputPackage, tracked)
             if (installedType != null) {
+                val installedVersion = pkgInfo?.versionName?.takeIf { it.isNotBlank() } ?: result.version
                 remoteBuildRepository.markInstalled(remote.id)
-                recordInstalledBuild(apkFile, outputPackage, tracked, installedType)
+                recordInstalledBuild(apkFile, outputPackage, installedVersion, tracked, installedType)
                 notifyBuildStatus(
                     jobId = remote.id,
-                    title = "Updated $outputPackage ${result.version}",
+                    title = "Updated $outputPackage $installedVersion",
                     text = "Patched remotely and updated automatically."
                 )
                 return
@@ -211,6 +212,7 @@ class RemoteBuildWatchWorker(
     private suspend fun recordInstalledBuild(
         apkFile: File,
         outputPackage: String,
+        installedVersion: String,
         tracked: RemoteBuildJob,
         installType: InstallType
     ) {
@@ -224,7 +226,7 @@ class RemoteBuildWatchWorker(
                 currentPackageName = outputPackage,
                 originalPackageName = tracked.packageName,
                 isClone = isClone,
-                version = tracked.version,
+                version = installedVersion,
                 installType = installType,
                 patchSelection = selection
             )
