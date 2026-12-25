@@ -1,0 +1,135 @@
+package app.morphe.manager.remote
+
+import android.os.Build
+import app.morphe.manager.domain.bundles.PatchBundleSource
+import app.morphe.manager.domain.bundles.RemotePatchBundle
+import app.morphe.manager.domain.manager.PreferencesManager
+import app.morphe.manager.domain.repository.PatchBundleRepository
+import app.morphe.manager.util.Options
+import app.morphe.manager.util.PatchSelection
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonPrimitive
+
+private val SUPPORTED_REMOTE_ABIS = setOf("arm64-v8a", "armeabi-v7a", "x86", "x86_64")
+
+/**
+ * Converts Morphe Manager's patch selections, options, and remote patch bundles into the exact
+ * [RemoteBuildRequest] contract accepted by morpha-server.
+ */
+class RemoteBuildRequestBuilder(
+    private val patchBundleRepository: PatchBundleRepository,
+    private val prefs: PreferencesManager
+) {
+    suspend fun build(
+        packageName: String,
+        version: String,
+        apkUrl: String,
+        apkSha256: String?,
+        selectedPatches: PatchSelection,
+        options: Options,
+        deviceAbis: List<String> = Build.SUPPORTED_ABIS?.toList().orEmpty()
+    ): RemoteBuildRequest = withContext(Dispatchers.IO) {
+        val cleanApkUrl = validateHttpUrl(apkUrl)
+            ?: throw IllegalArgumentException("A valid direct public http:// or https:// APK URL is required.")
+        val cleanApkSha = normalizeOptionalSha256(apkSha256)
+
+        val sourcesByUid = patchBundleRepository.sources.first().associateBy { it.uid }
+        val bundles = mutableListOf<RemoteBundle>()
+        val seenPatchNamesLower = mutableSetOf<String>()
+
+        selectedPatches.entries
+            .filter { (_, patches) -> patches.isNotEmpty() }
+            .sortedBy { it.key }
+            .forEach { (uid, patchNames) ->
+                val source = sourcesByUid[uid]
+                    ?: throw IllegalStateException("Selected patch source (uid=$uid) is no longer available.")
+                val remoteSource = source as? RemotePatchBundle
+                    ?: throw IllegalArgumentException(
+                        "Remote builds require remote patch sources. \"${source.displayTitle}\" is a local-only bundle."
+                    )
+
+                val bundleVersion = remoteSource.version?.takeIf { it.isNotBlank() }
+                    ?: throw IllegalStateException("Patch source \"${remoteSource.displayTitle}\" has no downloaded version yet.")
+                val bundleUrl = validateHttpUrl(remoteSource.resolveDownloadUrl())
+                    ?: throw IllegalStateException("Patch source \"${remoteSource.displayTitle}\" has no valid public download URL.")
+                val bundleSha256 = remoteSource.installedBundleSha256()
+
+                val bundleOptions = options[uid].orEmpty()
+                val remotePatches = patchNames
+                    .map { it.trim() }
+                    .filter { it.isNotEmpty() }
+                    .sorted()
+                    .map { patchName ->
+                        val lower = patchName.lowercase()
+                        if (!seenPatchNamesLower.add(lower)) {
+                            throw IllegalArgumentException(
+                                "Duplicate patch name \"$patchName\" selected across multiple sources."
+                            )
+                        }
+                        val encodedOptions = encodePatchOptions(bundleOptions[patchName])
+                        RemotePatch(
+                            name = patchName,
+                            options = encodedOptions
+                        )
+                    }
+
+                if (remotePatches.isEmpty()) return@forEach
+
+                bundles += RemoteBundle(
+                    source = canonicalBundleSource(remoteSource),
+                    version = bundleVersion,
+                    url = bundleUrl,
+                    sha256 = bundleSha256,
+                    patches = remotePatches
+                )
+            }
+
+        if (bundles.isEmpty()) {
+            throw IllegalArgumentException("Select at least one patch before submitting a remote build.")
+        }
+
+        val stripLibs = prefs.stripUnusedNativeLibs.get()
+        val architectures = if (stripLibs) {
+            deviceAbis.firstOrNull { it in SUPPORTED_REMOTE_ABIS }?.let { listOf(it) }
+        } else {
+            null
+        }
+
+        RemoteBuildRequest(
+            packageName = packageName,
+            version = version,
+            apk = RemoteInput(url = cleanApkUrl, sha256 = cleanApkSha),
+            patchBundles = bundles.sortedBy { it.source },
+            architectures = architectures
+        )
+    }
+
+    private fun canonicalBundleSource(source: PatchBundleSource): String =
+        source.patchSourceEntry.ifBlank { source.displayTitle }.take(512)
+}
+
+internal fun encodePatchOptions(raw: Map<String, Any?>?): Map<String, JsonElement> {
+    if (raw.isNullOrEmpty()) return emptyMap()
+    val out = linkedMapOf<String, JsonElement>()
+    raw.entries.sortedBy { it.key }.forEach { (key, value) ->
+        if (key.isBlank() || value == null) return@forEach
+        toJsonElement(value)?.let { out[key] = it }
+    }
+    return out
+}
+
+internal fun toJsonElement(value: Any?): JsonElement? = when (value) {
+    null -> null
+    is JsonElement -> value
+    is Boolean -> JsonPrimitive(value)
+    is Number -> JsonPrimitive(value)
+    is String -> JsonPrimitive(value)
+    is List<*> -> JsonArray(value.map { item -> toJsonElement(item) ?: JsonNull })
+    is Array<*> -> JsonArray(value.map { item -> toJsonElement(item) ?: JsonNull })
+    else -> JsonPrimitive(value.toString())
+}

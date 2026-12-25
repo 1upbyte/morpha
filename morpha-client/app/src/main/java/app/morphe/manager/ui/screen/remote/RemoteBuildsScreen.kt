@@ -1,0 +1,347 @@
+package app.morphe.manager.ui.screen.remote
+
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import app.morphe.manager.R
+import app.morphe.manager.data.room.remote.RemoteBuildJob
+import app.morphe.manager.remote.SigningCompatibility
+import app.morphe.manager.ui.model.navigation.Patcher
+import app.morphe.manager.ui.screen.settings.system.InstallerFlowDialogs
+import app.morphe.manager.ui.screen.shared.*
+import app.morphe.manager.ui.viewmodel.InstallViewModel
+import app.morphe.manager.ui.viewmodel.RemoteBuildsViewModel
+import com.composables.icons.materialsymbols.MaterialSymbols
+import com.composables.icons.materialsymbols.rounded.*
+import org.koin.androidx.compose.koinViewModel
+
+@Composable
+fun RemoteBuildsScreen(
+    onBack: () -> Unit,
+    onReconnect: (Patcher.ViewModelParams) -> Unit,
+    onOpenRemoteSettings: () -> Unit,
+    viewModel: RemoteBuildsViewModel = koinViewModel(),
+    installViewModel: InstallViewModel = koinViewModel()
+) {
+    val jobs by viewModel.jobs.collectAsStateWithLifecycle()
+
+    InstallerFlowDialogs(installViewModel = installViewModel)
+
+    viewModel.viewingLogsJobId?.let { jobId ->
+        AlertDialog(
+            onDismissRequest = viewModel::closeLogs,
+            title = { Text("Build logs (${jobId.take(8)})") },
+            text = {
+                if (viewModel.loadingLogs) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(120.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        CircularProgressIndicator()
+                    }
+                } else {
+                    Text(
+                        text = viewModel.viewingLogsText.orEmpty(),
+                        style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                        modifier = Modifier
+                            .heightIn(max = 360.dp)
+                            .verticalScroll(rememberScrollState())
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = viewModel::closeLogs) {
+                    Text(stringResource(R.string.close))
+                }
+            }
+        )
+    }
+
+    viewModel.signingWarning?.let { (job, mismatch) ->
+        AlertDialog(
+            onDismissRequest = viewModel::dismissSigningWarning,
+            icon = { Icon(MaterialSymbols.Rounded.Warning, contentDescription = null) },
+            title = { Text(stringResource(R.string.remote_builds_signing_mismatch_title)) },
+            text = {
+                Text(
+                    text = stringResource(
+                        R.string.remote_builds_signing_mismatch_body,
+                        mismatch.packageName,
+                        mismatch.installedSha256.take(12),
+                        mismatch.buildSha256.take(12)
+                    )
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        viewModel.downloadAndInstall(
+                            job = job,
+                            installViewModel = installViewModel,
+                            ignoreSigningWarning = true
+                        )
+                    }
+                ) {
+                    Text(stringResource(R.string.continue_))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = viewModel::dismissSigningWarning) {
+                    Text(stringResource(android.R.string.cancel))
+                }
+            }
+        )
+    }
+
+    SubpageScaffold(
+        title = stringResource(R.string.remote_builds_title),
+        onBack = onBack
+    ) {
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                FilledTonalButton(
+                    onClick = viewModel::syncHistory,
+                    enabled = !viewModel.syncing && viewModel.isServerConfigured
+                ) {
+                    if (viewModel.syncing) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp
+                        )
+                        Spacer(Modifier.width(8.dp))
+                    } else {
+                        Icon(MaterialSymbols.Rounded.Refresh, contentDescription = null)
+                        Spacer(Modifier.width(6.dp))
+                    }
+                    Text(stringResource(R.string.remote_builds_sync))
+                }
+                OutlinedButton(onClick = onOpenRemoteSettings) {
+                    Icon(MaterialSymbols.Rounded.Settings, contentDescription = null)
+                    Spacer(Modifier.width(6.dp))
+                    Text(stringResource(R.string.remote_builder_title))
+                }
+            }
+
+            if (!viewModel.isServerConfigured) {
+                Surface(
+                    color = MaterialTheme.colorScheme.secondaryContainer,
+                    shape = MaterialTheme.shapes.medium,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = stringResource(R.string.remote_builds_not_configured),
+                        style = MaterialTheme.typography.bodyMedium,
+                        modifier = Modifier.padding(16.dp)
+                    )
+                }
+            }
+
+            viewModel.syncError?.let { err ->
+                Text(
+                    text = err,
+                    color = MaterialTheme.colorScheme.error,
+                    style = MaterialTheme.typography.bodySmall
+                )
+            }
+
+            viewModel.actionError?.let { err ->
+                Surface(
+                    color = MaterialTheme.colorScheme.errorContainer,
+                    contentColor = MaterialTheme.colorScheme.onErrorContainer,
+                    shape = MaterialTheme.shapes.medium,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier.padding(12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = err,
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.weight(1f)
+                        )
+                        TextButton(onClick = viewModel::clearActionError) {
+                            Text(stringResource(R.string.close))
+                        }
+                    }
+                }
+            }
+
+            if (jobs.isEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 48.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = stringResource(R.string.remote_builds_empty),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            } else {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    jobs.forEach { job ->
+                        key(job.jobId) {
+                            RemoteBuildJobCard(
+                                job = job,
+                                appliedPatches = viewModel.decodeAppliedPatches(job),
+                                signingCompat = if (job.isSucceeded) viewModel.signingCompatibility(job) else null,
+                                busy = viewModel.busyJobId == job.jobId,
+                                onReconnect = { onReconnect(viewModel.buildReconnectParams(job)) },
+                                onInstall = { viewModel.downloadAndInstall(job, installViewModel) },
+                                onViewLogs = { viewModel.openLogs(job.jobId) },
+                                onDelete = { viewModel.deleteLocalRecord(job.jobId) }
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun RemoteBuildJobCard(
+    job: RemoteBuildJob,
+    appliedPatches: List<String>,
+    signingCompat: SigningCompatibility?,
+    busy: Boolean,
+    onReconnect: () -> Unit,
+    onInstall: () -> Unit,
+    onViewLogs: () -> Unit,
+    onDelete: () -> Unit
+) {
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "${job.packageName} ${job.version}",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = buildString {
+                            append("Job ${job.jobId.take(8)} • ${job.status}")
+                            if (job.stage.isNotBlank() && job.isActive) append(" (${job.stage})")
+                            if (job.reused) append(" • reused")
+                            if (job.autoSubmitted) append(" • auto")
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+
+                if (!job.isActive) {
+                    IconButton(onClick = onDelete) {
+                        Icon(
+                            imageVector = MaterialSymbols.Rounded.Delete,
+                            contentDescription = stringResource(R.string.delete)
+                        )
+                    }
+                }
+            }
+
+            if (appliedPatches.isNotEmpty()) {
+                Text(
+                    text = "Applied (${appliedPatches.size}): ${appliedPatches.joinToString(", ")}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+
+            when (signingCompat) {
+                is SigningCompatibility.Matches -> {
+                    Text(
+                        text = stringResource(R.string.remote_builds_signing_matches),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
+                is SigningCompatibility.Mismatch -> {
+                    Text(
+                        text = stringResource(R.string.remote_builds_signing_mismatch_short),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+                else -> Unit
+            }
+
+            job.error?.takeIf { it.isNotBlank() }?.let { err ->
+                Text(
+                    text = err,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                if (job.isActive) {
+                    Button(onClick = onReconnect) {
+                        Text(stringResource(R.string.remote_builds_reconnect))
+                    }
+                } else if (job.isSucceeded) {
+                    Button(
+                        onClick = onInstall,
+                        enabled = !busy
+                    ) {
+                        if (busy) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                strokeWidth = 2.dp
+                            )
+                            Spacer(Modifier.width(6.dp))
+                        }
+                        Text(stringResource(R.string.install))
+                    }
+                }
+
+                OutlinedButton(onClick = onViewLogs) {
+                    Text(stringResource(R.string.remote_builds_logs))
+                }
+            }
+        }
+    }
+}
