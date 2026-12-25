@@ -89,8 +89,15 @@ class RemoteBuilderSettingsViewModel(
     fun saveCredentialsOnly() {
         viewModelScope.launch {
             val normalized = normalizeServerUrl(serverUrlInput)
-            credentialsStore.save(normalized, tokenInput.trim())
-            serverUrlInput = normalized
+            val validUrl = validateHttpUrl(normalized) ?: return@launch
+            val cleanToken = tokenInput.trim()
+            if (cleanToken.isEmpty()) return@launch
+            runCatching { credentialsStore.save(validUrl, cleanToken) }
+                .onSuccess {
+                    serverUrlInput = validUrl
+                    tokenInput = cleanToken
+                    updateDelivery.sync()
+                }
         }
     }
 

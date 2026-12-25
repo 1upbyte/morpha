@@ -421,19 +421,38 @@ class PatcherWorker(
                 args.onPatchCompleted()
             }
 
-            // Step 4: Download & verify signed APK from morpha-server.
+            // Step 4: Download & verify signed APK from morpha-server (resuming via Range on transient network blips).
             advanceToRank(4, "Downloading & verifying signed APK")
             val outputFile = File(args.output)
-            remoteBuildRepository.downloadSignedApk(
-                job = job,
-                destination = outputFile,
-                onProgress = { read, total ->
-                    if (total != null && total > 0L) {
-                        val pct = ((read * 100L) / total).toInt().coerceIn(0, 100)
-                        updateNotification("Downloading signed APK", "$pct%")
-                    }
+            var downloadAttempts = 0
+            while (true) {
+                try {
+                    remoteBuildRepository.downloadSignedApk(
+                        job = job,
+                        destination = outputFile,
+                        onProgress = { read, total ->
+                            if (total != null && total > 0L) {
+                                val pct = ((read * 100L) / total).toInt().coerceIn(0, 100)
+                                updateNotification("Downloading signed APK", "$pct%")
+                            }
+                        }
+                    )
+                    break
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: MorphaApiException) {
+                    if (e.statusCode in 400..499) throw e
+                    downloadAttempts++
+                    if (downloadAttempts >= MAX_TRANSIENT_DOWNLOAD_RETRIES) throw e
+                    args.logger.warn("Transient download error (${e.serverMessage}); resuming...")
+                    delay(POLL_RETRY_BACKOFF)
+                } catch (e: java.io.IOException) {
+                    downloadAttempts++
+                    if (downloadAttempts >= MAX_TRANSIENT_DOWNLOAD_RETRIES) throw e
+                    args.logger.warn("Network interruption while downloading signed APK (${e.message}); resuming...")
+                    delay(POLL_RETRY_BACKOFF)
                 }
-            )
+            }
             args.logger.info("Downloaded and verified signed APK (${outputFile.length()} bytes)")
 
             // Check signing certificate compatibility against any currently installed package.
@@ -495,6 +514,7 @@ class PatcherWorker(
         private val POLL_INTERVAL = 1500.milliseconds
         private val POLL_RETRY_BACKOFF = 3000.milliseconds
         private const val MAX_TRANSIENT_POLL_ERRORS = 20
+        private const val MAX_TRANSIENT_DOWNLOAD_RETRIES = 3
 
         fun stopCompletionSound() = CompletionSound.stop()
 
