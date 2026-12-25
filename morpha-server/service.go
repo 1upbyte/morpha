@@ -304,7 +304,7 @@ func (a *Service) build(ctx context.Context, j Job) {
 		if err = a.s.stage(j.ID, "downloading_apk"); err != nil {
 			return err
 		}
-		path, digest, err := a.cached(ctx, j.Request.APK, "apk:"+j.Request.PackageName, j.Request.Version)
+		path, digest, err := a.resolveAndCacheAPK(ctx, j.Request, log)
 		if err != nil {
 			return err
 		}

@@ -1552,7 +1552,7 @@ Details: %2$s"</string>
 
     <!-- Morpha Remote Builder -->
     <string name="remote_builder_title" translatable="false">Remote builder</string>
-    <string name="remote_builder_summary" translatable="false">Server URL, token, auto-updates, and APK catalogs</string>
+    <string name="remote_builder_summary" translatable="false">Server URL, token, and automatic remote updates</string>
     <string name="remote_builder_connection_section" translatable="false">morpha-server connection</string>
     <string name="remote_builder_server_url_label" translatable="false">Server URL</string>
     <string name="remote_builder_bearer_token_label" translatable="false">Bearer token</string>

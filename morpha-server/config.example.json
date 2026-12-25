@@ -2,6 +2,7 @@
   "listen": ":8080",
   "data_dir": "/data",
   "proxy_url": "",
+  "trusted_signatures": {},
   "max_parallel_builds": 2,
   "build_memory_mb": 4096,
   "build_cpus": 2,

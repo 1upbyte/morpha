@@ -19,7 +19,6 @@ import app.morphe.manager.domain.bundles.AppPatchUpdateChecker
 import app.morphe.manager.domain.bundles.AppVersionCatalog
 import app.morphe.manager.domain.bundles.BundledAppTarget
 import app.morphe.manager.domain.bundles.recommendedEntry
-import app.morphe.manager.remote.ApkUrlResolver
 import app.morphe.manager.domain.installer.InstallerManager
 import app.morphe.manager.domain.installer.RootInstaller
 import app.morphe.manager.domain.manager.HomeAppButtonPreferences
@@ -109,8 +108,7 @@ class BatchPlanResolver(
     private val installerManager: InstallerManager,
     private val rootInstaller: RootInstaller,
     private val pm: PM,
-    private val appPatchUpdates: AppPatchUpdateChecker,
-    private val apkUrlResolver: ApkUrlResolver
+    private val appPatchUpdates: AppPatchUpdateChecker
 ) {
     /** Resolves every package in parallel and returns the items in the requested order. */
     suspend fun resolve(targets: List<BatchTarget>): List<BatchPatchItem> = coroutineScope {
@@ -155,13 +153,22 @@ class BatchPlanResolver(
         require(attachedFile == null) { "Remote builds require a public APK URL, not a local APK." }
         val mount = false
         val versions = compatibleVersions ?: versionCatalog.loadedCompatibleVersions()[packageName].orEmpty()
+        val scopedVersions = if (chosenBundleUid != null) {
+            versions.filter { it.bundleUid == chosenBundleUid }.ifEmpty { versions }
+        } else {
+            versions
+        }
+        val recommended = scopedVersions.recommendedEntry()
         val installedVersion = installedAppRepository.get(target.id)?.version
-        val candidates = (listOfNotNull(installedVersion, versions.recommendedEntry()?.target?.version) +
-            versions.mapNotNull { it.target.version }).distinct()
-        val source = remoteSource ?: candidates.firstNotNullOfOrNull { version ->
-            apkUrlResolver.resolve(packageName, version)?.let { resolved ->
-                BatchApkSource.Remote(resolved.url, version, resolved.sha256)
-            }
+        val chosenTarget = when {
+            recommended?.target?.version != null -> recommended
+            installedVersion != null -> scopedVersions.firstOrNull { it.target.version == installedVersion }
+            else -> scopedVersions.firstOrNull { it.target.version != null }
+        }
+        val chosenVersion = chosenTarget?.target?.version ?: installedVersion
+        val chosenVersionCode = chosenTarget?.abiBuild(Build.SUPPORTED_ABIS)?.versionCode?.toLong()
+        val source = remoteSource ?: chosenVersion?.takeIf { it.isNotBlank() }?.let { ver ->
+            BatchApkSource.Remote(version = ver, versionCode = chosenVersionCode)
         }
 
         /** Blocks the item without a source, which is every reason it has to be replaced. */
@@ -238,14 +245,12 @@ class BatchPlanResolver(
     suspend fun reattach(item: BatchPatchItem, file: File): BatchPatchItem =
         reresolve(item, attachedFile = file, acceptSignature = false)
 
-    suspend fun useRemoteUrl(item: BatchPatchItem, version: String, url: String, sha256: String?): BatchPatchItem {
-        apkUrlResolver.rememberUrl(item.packageName, version, url, sha256)
-        val resolved = checkNotNull(apkUrlResolver.resolve(item.packageName, version))
+    suspend fun useRemoteVersion(item: BatchPatchItem, version: String, versionCode: Long? = null): BatchPatchItem {
         return resolve(
             target = item.target,
             allowIncompatible = item.forceVersionMismatch,
             chosenBundleUid = item.chosenBundleUid,
-            remoteSource = BatchApkSource.Remote(resolved.url, version, resolved.sha256)
+            remoteSource = BatchApkSource.Remote(version, versionCode)
         ).copy(forceVersionMismatch = item.forceVersionMismatch)
     }
 

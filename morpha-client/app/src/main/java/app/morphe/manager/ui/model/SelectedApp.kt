@@ -38,7 +38,7 @@ sealed interface SelectedApp : Parcelable {
     ) : SelectedApp
 
     /**
-     * A remote build target supplied to morpha-server via direct public HTTP(S) URL.
+     * A remote build target whose stock APK is fetched automatically by morpha-server.
      * When [existingJobId] is non-null, the client reconnects to that server build instead of
      * submitting a new build request.
      */
@@ -46,10 +46,7 @@ sealed interface SelectedApp : Parcelable {
     data class Remote(
         override val packageName: String,
         override val version: String,
-        val apkUrl: String,
-        val apkSha256: String? = null,
+        override val versionCode: Long? = null,
         val existingJobId: String? = null
-    ) : SelectedApp {
-        override val versionCode: Long? get() = null
-    }
+    ) : SelectedApp
 }

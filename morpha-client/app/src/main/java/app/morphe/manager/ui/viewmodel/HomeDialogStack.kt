@@ -36,13 +36,6 @@ sealed interface HomeDialog {
     data object FilePickerPrompt : ApkSource
     data object InstalledAppPicker : ApkSource
     data object RemoteServerNotConfigured : ApkSource
-    data class RemoteApkUrl(
-        val packageName: String,
-        val initialVersion: String,
-        val initialUrl: String,
-        val initialSha256: String,
-        val initialSource: app.morphe.manager.remote.ApkUrlSource?
-    ) : ApkSource
 
     data class WrongPackage(val state: WrongPackageDialogState) : HomeDialog
     data class SplitApkWarning(val packageName: String) : HomeDialog

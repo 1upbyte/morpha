@@ -6,6 +6,7 @@
 package app.morphe.manager.ui.viewmodel
 
 import android.app.Application
+import android.os.Build
 import android.content.ComponentName
 import android.content.Intent
 import android.net.Uri
@@ -41,9 +42,6 @@ import app.morphe.manager.domain.repository.SourceMuteRepository
 import app.morphe.manager.domain.selection.PatchChanges
 import app.morphe.manager.domain.selection.SavedPatchConfiguration
 import app.morphe.manager.notification.UpdateNotificationDelivery
-import app.morphe.manager.remote.ApkUrlResolver
-import app.morphe.manager.remote.ResolvedApkUrl
-import app.morphe.manager.remote.ApkUrlSource
 import app.morphe.manager.patcher.patch.*
 import app.morphe.manager.patcher.patch.PatchBundleInfo.Extensions.patchesByName
 import app.morphe.manager.ui.model.ApkDownloadHelperHost
@@ -208,8 +206,7 @@ class BatchPatcherViewModel(
     downloadedApkFinder: DownloadedApkFinder,
     rootInstaller: RootInstaller,
     /** Panel the editor docks under its list, with the sets kept for the app and the copies. */
-    val editPanel: SelectionPanelController,
-    private val apkUrlResolver: ApkUrlResolver
+    val editPanel: SelectionPanelController
 ) : ViewModel(), ApkDownloadHelperHost {
     val state = coordinator.state
 
@@ -250,32 +247,6 @@ class BatchPatcherViewModel(
 
     fun requestAttach(packageName: String) {
         state.value?.items?.firstOrNull { it.id == packageName }?.let(::beginApkChoice)
-    }
-
-    data class RemoteUrlChoice(
-        val item: BatchPatchItem,
-        val versions: List<BundledAppTarget>,
-        val version: String,
-        val resolved: ResolvedApkUrl?
-    )
-
-    var remoteUrlChoice: RemoteUrlChoice? by mutableStateOf(null)
-        private set
-
-    fun dismissRemoteUrl() { remoteUrlChoice = null }
-
-    suspend fun resolveRemoteUrl(packageName: String, version: String) = apkUrlResolver.resolve(packageName, version)
-
-    fun confirmRemoteUrl(version: String, url: String, sha256: String?) {
-        val choice = remoteUrlChoice ?: return
-        viewModelScope.launch {
-            try {
-                coordinator.useRemoteUrl(choice.item.id, version, url, sha256)?.join()
-                remoteUrlChoice = null
-            } catch (e: Exception) {
-                messages.show(e.message ?: "Could not save APK URL")
-            }
-        }
     }
 
     /**
@@ -334,11 +305,16 @@ class BatchPatcherViewModel(
     private suspend fun showApkChoice(item: BatchPatchItem, bundleUid: Int?) = whileProcessingApk {
         val allCompatible = versionCatalog.loadedCompatibleVersions()[item.packageName].orEmpty()
         val compatible = allCompatible.filter { it.bundleUid == bundleUid }.ifEmpty { allCompatible }
-        // The version the newer version badge and the automatic pass name, out of every one shown
         val recommended = item.patchSourceTargets(compatible).recommendedEntry()
-        val version = item.source?.version ?: recommended?.target?.version.orEmpty()
+            ?: compatible.recommendedEntry()
+        val version = recommended?.target?.version ?: item.source?.version.orEmpty()
+        val versionCode = recommended?.abiBuild(Build.SUPPORTED_ABIS)?.versionCode?.toLong()
         sourcePick = null
-        remoteUrlChoice = RemoteUrlChoice(item, compatible, version, apkUrlResolver.resolve(item.packageName, version))
+        if (version.isNotBlank()) {
+            coordinator.useRemoteVersion(item.id, version, versionCode)?.join()
+        } else {
+            messages.show("No compatible app version is declared by the selected patch sources.")
+        }
     }
 
     fun selectApkVersion(target: BundledAppTarget) {

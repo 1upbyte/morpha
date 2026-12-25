@@ -241,3 +241,136 @@ func TestRealResourceLimitsAndCancellation(t *testing.T) {
 		t.Fatal("child processes survived cancellation")
 	}
 }
+
+func TestRealAPKPureFetchAndSignatureVerification(t *testing.T) {
+	c := defaults()
+	c.DataDir = t.TempDir()
+	c.Keystore = "/secrets/signing.p12"
+	c.KeystoreType = "PKCS12"
+	c.KeystorePassword = "fixture-password"
+	c.KeyPassword = "fixture-password"
+	c.BuildCPUs = 1
+	c.BuildTimeoutSecs = 120
+	c.APKPureURL = "http://apkpure.example/m/v3/cms/app_version"
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Second)
+	defer cancel()
+	e, err := newJavaEngine(ctx, c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := openStore(c.DataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.db.Close()
+	if err = s.addToken("first", testSecret); err != nil {
+		t.Fatal(err)
+	}
+	protoResp := makeAPKPureResponse([]apkpureCandidate{
+		{PackageName: "com.example.fixture", VersionCode: 1, VersionName: "1.0", AssetType: "APK", AssetURL: "http://apkpure.example/fixture-signed.apk"},
+	})
+	inputs := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/m/v3/cms/app_version":
+			w.Write(protoResp)
+		case "/fixture-signed.apk":
+			http.ServeFile(w, r, "/fixtures/fixture-signed.apk")
+		case "/patches.mpp":
+			http.ServeFile(w, r, "/fixtures/fixture.mpp")
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer inputs.Close()
+	client, err := newDownloadClient("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	transport := client.Transport.(*publicTransport)
+	transport.lookup = func(context.Context, string) ([]netip.Addr, error) {
+		return []netip.Addr{netip.MustParseAddr("1.1.1.1")}, nil
+	}
+	transport.dial = func(ctx context.Context, network, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, network, inputs.Listener.Addr().String())
+	}
+	a, err := newService(c, s, e, client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = a.startup(); err != nil {
+		t.Fatal(err)
+	}
+	workers := a.run(ctx)
+	defer func() { cancel(); workers.Wait() }()
+
+	bundleDigest, _, err := fileDigest("/fixtures/fixture.mpp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Request has NO apk.url — server fetches from APKPure and verifies real apksigner cert.
+	request := BuildRequest{
+		PackageName:        "com.example.fixture",
+		Version:            "1.0",
+		VersionCode:        1,
+		ExpectedSignatures: []string{e.cert},
+		Bundles: []Bundle{{
+			Source:  "fixture",
+			Version: "1",
+			Input:   Input{URL: "http://apkpure.example/patches.mpp", SHA256: bundleDigest},
+			Patches: []Patch{{Name: "Fixture patch", Options: map[string]json.RawMessage{
+				"enabled": json.RawMessage(`true`),
+				"label":   json.RawMessage(`"quoted \"text\" \\ path\nnext"`),
+			}}},
+		}},
+	}
+	data, _ := json.Marshal(request)
+	response := call(a.handler(), "POST", "/v1/builds", testSecret, data)
+	if response.Code != 202 {
+		t.Fatalf("submit failed: %d %s", response.Code, response.Body.String())
+	}
+	var submitted struct {
+		Job Job `json:"job"`
+	}
+	if err = json.Unmarshal(response.Body.Bytes(), &submitted); err != nil {
+		t.Fatal(err)
+	}
+	var job Job
+	for ctx.Err() == nil {
+		job, err = s.get(ctx, submitted.Job.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if job.Status == "succeeded" || job.Status == "failed" {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if job.Status != "succeeded" {
+		log, _ := os.ReadFile(filepath.Join(c.DataDir, "jobs", job.ID, "build.log"))
+		t.Fatalf("APKPure build failed: %s %s\n%s", job.Status, job.Error, log)
+	}
+
+	// Wrong expected signature must fail during real apksigner verification.
+	request.ExpectedSignatures = []string{strings.Repeat("f", 64)}
+	badData, _ := json.Marshal(request)
+	badResp := call(a.handler(), "POST", "/v1/builds", testSecret, badData)
+	if badResp.Code != 202 {
+		t.Fatalf("submit bad sig: %d %s", badResp.Code, badResp.Body.String())
+	}
+	if err = json.Unmarshal(badResp.Body.Bytes(), &submitted); err != nil {
+		t.Fatal(err)
+	}
+	for ctx.Err() == nil {
+		job, err = s.get(ctx, submitted.Job.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if job.Status == "succeeded" || job.Status == "failed" {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if job.Status != "failed" || !strings.Contains(job.Error, "does not match expected upstream signature") {
+		t.Fatalf("expected signature mismatch failure, got status=%s err=%q", job.Status, job.Error)
+	}
+}

@@ -54,10 +54,18 @@ type fakeEngine struct {
 	active, max, calls atomic.Int32
 	gate               <-chan struct{}
 	fail               bool
+	inputCert          string
+	inputCertErr       error
 }
 
 func (e *fakeEngine) Identity() string    { return "fixture-engine" }
 func (e *fakeEngine) Certificate() string { return strings.Repeat("a", 64) }
+func (e *fakeEngine) VerifyInputAPK(context.Context, string) ([]string, error) {
+	if e.inputCert == "" {
+		return nil, e.inputCertErr
+	}
+	return []string{e.inputCert}, e.inputCertErr
+}
 func (e *fakeEngine) Patch(ctx context.Context, work string, r BuildRequest, log io.Writer) (EngineReport, error) {
 	n := e.active.Add(1)
 	defer e.active.Add(-1)
@@ -878,5 +886,179 @@ func TestIsSplitAPKArchive(t *testing.T) {
 	}
 	if isSplitAPKArchive(makeZip("other.zip", "readme.txt")) {
 		t.Fatal("non-APK ZIP misclassified as split archive")
+	}
+}
+
+func encodeProtoBytes(field uint64, val []byte) []byte {
+	var b bytes.Buffer
+	b.Write(appendVarint((field << 3) | 2))
+	b.Write(appendVarint(uint64(len(val))))
+	b.Write(val)
+	return b.Bytes()
+}
+
+func appendVarint(v uint64) []byte {
+	var out [10]byte
+	n := 0
+	for v >= 0x80 {
+		out[n] = byte(v) | 0x80
+		v >>= 7
+		n++
+	}
+	out[n] = byte(v)
+	return out[:n+1]
+}
+
+func makeAPKPureResponse(items []apkpureCandidate) []byte {
+	var f7 bytes.Buffer
+	for _, it := range items {
+		var asset bytes.Buffer
+		if it.AssetSHA1 != "" {
+			asset.Write(encodeProtoBytes(3, []byte(it.AssetSHA1)))
+		}
+		if it.AssetType != "" {
+			asset.Write(encodeProtoBytes(8, []byte(it.AssetType)))
+		}
+		asset.Write(encodeProtoBytes(9, []byte(it.AssetURL)))
+
+		var app bytes.Buffer
+		app.Write(encodeProtoBytes(4, []byte(it.PackageName)))
+		app.Write(encodeProtoBytes(5, []byte(fmt.Sprintf("%d", it.VersionCode))))
+		app.Write(encodeProtoBytes(6, []byte(it.VersionName)))
+		app.Write(encodeProtoBytes(24, asset.Bytes()))
+
+		card := encodeProtoBytes(2, app.Bytes())
+		item := encodeProtoBytes(3, card)
+		f7.Write(encodeProtoBytes(2, item))
+	}
+	f1 := encodeProtoBytes(7, f7.Bytes())
+	return encodeProtoBytes(1, f1)
+}
+
+func makeZipBytes(t *testing.T, entries map[string][]byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	w := zip.NewWriter(&buf)
+	for name, content := range entries {
+		f, err := w.Create(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.Write(content); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func TestAPKPureFetchABISelectionAndSignatureVerification(t *testing.T) {
+	arm32 := makeZipBytes(t, map[string][]byte{
+		"AndroidManifest.xml":         []byte("m"),
+		"lib/armeabi-v7a/libnative.so": []byte("so32"),
+	})
+	arm64 := makeZipBytes(t, map[string][]byte{
+		"AndroidManifest.xml":       []byte("m"),
+		"lib/arm64-v8a/libnative.so": []byte("so64"),
+	})
+	protoResp := makeAPKPureResponse([]apkpureCandidate{
+		{PackageName: "com.example.app", VersionCode: 1001, VersionName: "2.0", AssetType: "APK", AssetURL: "https://cdn.example/arm32.apk"},
+		{PackageName: "com.example.app", VersionCode: 1002, VersionName: "2.0", AssetType: "APK", AssetURL: "https://cdn.example/arm64.apk"},
+	})
+	var hits atomic.Int32
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		hits.Add(1)
+		switch r.URL.Path {
+		case "/m/v3/cms/app_version":
+			return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(bytes.NewReader(protoResp)), Request: r}, nil
+		case "/arm32.apk":
+			return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(bytes.NewReader(arm32)), Request: r}, nil
+		case "/arm64.apk":
+			return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(bytes.NewReader(arm64)), Request: r}, nil
+		case "/patches.mpp":
+			return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("mpp")), Request: r}, nil
+		default:
+			return &http.Response{StatusCode: 404, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("not found")), Request: r}, nil
+		}
+	})}
+
+	goodCert := strings.Repeat("b", 64)
+	badCert := strings.Repeat("c", 64)
+	c := defaults()
+	c.DataDir = t.TempDir()
+	c.APKPureURL = "https://api.example/m/v3/cms/app_version"
+	s := testStore(t)
+	e := &fakeEngine{inputCert: goodCert}
+	svc, err := newService(c, s, e, client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := BuildRequest{
+		PackageName:        "com.example.app",
+		Version:            "2.0",
+		VersionCode:        1000,
+		Architectures:      []string{"arm64-v8a"},
+		ExpectedSignatures: []string{goodCert},
+		Bundles:            []Bundle{{Source: "s", Version: "1", Input: Input{URL: "https://cdn.example/patches.mpp"}, Patches: []Patch{{Name: "P"}}}},
+	}
+	if err := req.normalize(); err != nil {
+		t.Fatal(err)
+	}
+	var logBuf bytes.Buffer
+	path, digest, err := svc.resolveAndCacheAPK(context.Background(), req, &logBuf)
+	if err != nil {
+		t.Fatalf("expected arm64 fetch to succeed: %v\nlog:\n%s", err, logBuf.String())
+	}
+	if digest != hashBytes(arm64) {
+		t.Fatalf("got wrong APK digest %s, wanted arm64 %s", digest, hashBytes(arm64))
+	}
+	if !strings.Contains(logBuf.String(), "ABI mismatch") {
+		t.Fatalf("expected arm32 candidate to be skipped for ABI mismatch, log:\n%s", logBuf.String())
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatal(err)
+	}
+
+	// Wrong expected signature must be rejected.
+	reqBadSig := req
+	reqBadSig.ExpectedSignatures = []string{badCert}
+	if _, _, err := svc.resolveAndCacheAPK(context.Background(), reqBadSig, &bytes.Buffer{}); err == nil || !strings.Contains(err.Error(), "does not match expected upstream signature") {
+		t.Fatalf("expected signature mismatch rejection, got: %v", err)
+	}
+
+	// TOFU pinning when ExpectedSignatures is empty: first fetch pins goodCert, later cert change fails.
+	reqTofu := req
+	reqTofu.ExpectedSignatures = nil
+	if _, _, err := svc.resolveAndCacheAPK(context.Background(), reqTofu, &bytes.Buffer{}); err != nil {
+		t.Fatalf("TOFU first pin failed: %v", err)
+	}
+	e.inputCert = badCert
+	if _, _, err := svc.resolveAndCacheAPK(context.Background(), reqTofu, &bytes.Buffer{}); err == nil || !strings.Contains(err.Error(), "previously pinned certificate") {
+		t.Fatalf("expected TOFU mismatch rejection, got: %v", err)
+	}
+}
+
+func TestParseAPKSignerCertsRotationAndSourceStamp(t *testing.T) {
+	sample := `
+V3.1 Signer: (minSdkVersion=33, maxSdkVersion=2147483647) certificate DN: CN=Meta Platforms Inc.
+V3.1 Signer: (minSdkVersion=33, maxSdkVersion=2147483647) certificate SHA-256 digest: 3a10c50c18ba937506c2875e9047be74f8fd8b86fae2ff9feaa50a81fcb4c014
+V3.0 Signer: (minSdkVersion=24, maxSdkVersion=32) certificate DN: CN=Kevin Systrom
+V3.0 Signer: (minSdkVersion=24, maxSdkVersion=32) certificate SHA-256 digest: 5f3e50f435583c9ae626302a71f7340044087a7e2c60adacfc254205a993e305
+Source Stamp Signer: certificate DN: CN=Android
+Source Stamp Signer: certificate SHA-256 digest: 3257d599a49d2c961a471ca9843f59d341a405884583fc087df4237b733bbd6d
+`
+	certs := parseAPKSignerCerts(sample)
+	if len(certs) != 2 {
+		t.Fatalf("expected 2 signer certs (excluding Source Stamp), got %v", certs)
+	}
+	if certs[0] != "3a10c50c18ba937506c2875e9047be74f8fd8b86fae2ff9feaa50a81fcb4c014" ||
+		certs[1] != "5f3e50f435583c9ae626302a71f7340044087a7e2c60adacfc254205a993e305" {
+		t.Fatalf("unexpected certs: %v", certs)
+	}
+	common := intersectCerts(certs, []string{certs[1]})
+	if len(common) != 1 || common[0] != certs[1] {
+		t.Fatalf("expected rotated base + legacy split intersection to keep legacy cert, got %v", common)
 	}
 }

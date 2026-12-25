@@ -102,8 +102,6 @@ class RemoteBuildsViewModel(
             selectedApp = SelectedApp.Remote(
                 packageName = job.packageName,
                 version = job.version,
-                apkUrl = job.apkUrl,
-                apkSha256 = job.apkSha256,
                 existingJobId = job.jobId
             ),
             selectedPatches = selected,

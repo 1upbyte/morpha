@@ -48,6 +48,8 @@ Pass `-config FILE` or `MORPHA_CONFIG`. Any JSON key can be overridden via
 | `listen` | `:8080` | Plain HTTP bind address |
 | `data_dir` | `/data` | SQLite DB, cache, logs, and outputs |
 | `proxy_url` | empty | Outbound HTTP(S) or SOCKS5 proxy |
+| `apkpure_url` | `https://api.pureapk.com/m/v3/cms/app_version` | APKPure version lookup endpoint used when `apk` is omitted |
+| `trusted_signatures` | `{}` | Optional map of `package_name -> [sha256...]` trusted upstream APK signer certs |
 | `max_parallel_builds` | `2` | Concurrent jobs (including downloads) |
 | `build_memory_mb` | `4096` | Per-process address-space limit in worker (JVM heap is half) |
 | `build_cpus` | `2` | Worker CPU affinity count |
@@ -107,9 +109,8 @@ Example `POST /v1/builds`:
 {
   "package_name": "com.example.app",
   "version": "1.0",
-  "apk": {
-    "url": "https://downloads.example.org/app-1.0.apk"
-  },
+  "version_code": 100,
+  "expected_signatures": ["<optional-upstream-cert-sha256>"],
   "patch_bundles": [
     {
       "source": "example/patches",
@@ -124,9 +125,15 @@ Example `POST /v1/builds`:
 }
 ```
 
-- **Inputs:** Direct file URLs only. Optional `sha256` on `apk` or bundle entries
-  pins content; without it, versioned URLs are cached as immutable. Computed
-  digests are always returned in the result.
+- **Inputs:** When `apk` is omitted, the server resolves the requested
+  `package_name` + `version` (preferring `version_code` and matching
+  `architectures`) from APKPure automatically and verifies the stock APK's
+  signing certificate via `apksigner` against `trusted_signatures`,
+  `expected_signatures` from the patch bundle, or SQLite TOFU pinning. An
+  explicit `apk.url` (direct file URL) is still supported as an override.
+  Optional `sha256` on `apk` or bundle entries pins content; without it,
+  versioned URLs are cached as immutable. Computed digests are always returned
+  in the result.
 - **Patches:** Case-sensitive, unique names across bundles; unselected defaults
   are disabled. Missing/incompatible patches, invalid options, or APK
   package/version mismatches fail the build. Results list all applied patches,

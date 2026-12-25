@@ -41,7 +41,7 @@ class MorphaRemoteClientTest {
           "request": {
             "package_name": "com.example.app",
             "version": "1.0",
-            "apk": { "url": "https://example.org/app.apk" },
+            "version_code": 100,
             "patch_bundles": [
               {
                 "source": "example/patches",
@@ -50,7 +50,8 @@ class MorphaRemoteClientTest {
                 "patches": [{ "name": "Example Patch", "options": { "flag": true } }]
               }
             ],
-            "architectures": ["arm64-v8a"]
+            "architectures": ["arm64-v8a"],
+            "expected_signatures": ["${"b".repeat(64)}"]
           },
           "created_at": 1700000000,
           "updated_at": 1700000050,
@@ -186,7 +187,7 @@ class MorphaRemoteClientTest {
         val req = RemoteBuildRequest(
             packageName = "com.example.app",
             version = "1.0",
-            apk = RemoteInput("https://example.org/app.apk"),
+            versionCode = 100L,
             patchBundles = listOf(
                 RemoteBundle(
                     source = "example/patches",
@@ -195,7 +196,8 @@ class MorphaRemoteClientTest {
                     patches = listOf(RemotePatch("Example Patch", mapOf("flag" to JsonPrimitive(true))))
                 )
             ),
-            architectures = listOf("arm64-v8a")
+            architectures = listOf("arm64-v8a"),
+            expectedSignatures = listOf("b".repeat(64))
         )
 
         val submitted = client.submitBuild(req)

@@ -42,7 +42,6 @@ import app.morphe.manager.domain.batch.*
 import app.morphe.manager.domain.bundles.PatchBundleSource.Extensions.usesPrerelease
 import app.morphe.manager.ui.model.AppChangelogRequest
 import app.morphe.manager.ui.screen.home.*
-import app.morphe.manager.ui.screen.remote.RemoteApkUrlDialog
 import app.morphe.manager.ui.screen.patcher.ExpertPatchingInProgress
 import app.morphe.manager.ui.screen.patcher.PatcherErrorDialog
 import app.morphe.manager.ui.screen.patcher.PatcherErrorInfo
@@ -124,23 +123,6 @@ fun BatchPatcherScreen(
 
     val useExpertMode by viewModel.useExpertMode.getAsState()
     val autoDownloadApkHelpers = false
-
-    viewModel.remoteUrlChoice?.let { choice ->
-        RemoteApkUrlDialog(
-            appName = choice.item.appName,
-            packageName = choice.item.packageName,
-            compatibleVersions = choice.versions,
-            initialVersion = choice.version,
-            initialUrl = choice.resolved?.url.orEmpty(),
-            initialSha256 = choice.resolved?.sha256.orEmpty(),
-            initialSource = choice.resolved?.source,
-            isExpertMode = useExpertMode,
-            onResolveForVersion = { viewModel.resolveRemoteUrl(choice.item.packageName, it) },
-            onDismiss = viewModel::dismissRemoteUrl,
-            onConfirm = viewModel::confirmRemoteUrl,
-            confirmText = stringResource(R.string.save)
-        )
-    }
 
     // The queue's end gets the same finish as a single run, once per queue and only for one the
     // user watched run out. Opening the summary of a queue that ended earlier stays quiet
@@ -1293,7 +1275,7 @@ private fun itemDetails(item: BatchPatchItem): String = when (item.state) {
 
     else -> {
         val source = when (item.source) {
-            is BatchApkSource.Remote -> stringResource(R.string.remote_apk_dialog_url_label)
+            is BatchApkSource.Remote -> stringResource(R.string.remote_builder_title)
             is BatchApkSource.SavedOriginal -> stringResource(R.string.batch_patch_source_saved)
             is BatchApkSource.Installed -> stringResource(R.string.batch_patch_source_installed)
             is BatchApkSource.UserFile -> stringResource(R.string.batch_patch_source_file)

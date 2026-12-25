@@ -216,10 +216,9 @@ class PatcherWorker(
                 val request = requestBuilder.build(
                     packageName = remoteInput.packageName,
                     version = remoteInput.version,
-                    apkUrl = remoteInput.apkUrl,
-                    apkSha256 = remoteInput.apkSha256,
                     selectedPatches = args.selectedPatches,
-                    options = restrictedOptions
+                    options = restrictedOptions,
+                    versionCode = remoteInput.versionCode
                 )
                 args.logger.info("Submitting remote build for ${request.packageName} ${request.version} (${request.patchBundles.sumOf { it.patches.size }} patches)")
                 val response = remoteBuildRepository.submitBuild(

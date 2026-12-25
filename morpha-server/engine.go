@@ -31,6 +31,7 @@ type EngineReport struct {
 type Engine interface {
 	Identity() string
 	Certificate() string
+	VerifyInputAPK(context.Context, string) ([]string, error)
 	Patch(context.Context, string, BuildRequest, io.Writer) (EngineReport, error)
 	Sign(context.Context, string, string, io.Writer) error
 }
@@ -308,29 +309,57 @@ func (e *javaEngine) Patch(ctx context.Context, work string, r BuildRequest, out
 	if _, err := os.Stat(filepath.Join(work, "input.xapk")); err == nil {
 		inputPath = "/work/input.xapk"
 	}
-	args := append(e.javaArgs(), "patch", inputPath, "--exclusive", "--unsigned", "--out", "/work/unsigned.apk", "--result-file", "/work/report.json", "--temporary-files-path", "/work/tmp", "--save-original", "OFF", "--options-file", "/work/options.json")
-	for i := range r.Bundles {
-		args = append(args, "--patches", "/work/bundle-"+strconv.Itoa(i)+".mpp")
+	runPatch := func(force bool) (EngineReport, error) {
+		args := append(e.javaArgs(), "patch", inputPath, "--exclusive", "--unsigned", "--out", "/work/unsigned.apk", "--result-file", "/work/report.json", "--temporary-files-path", "/work/tmp", "--save-original", "OFF", "--options-file", "/work/options.json")
+		if force {
+			args = append(args, "--force")
+		}
+		for i := range r.Bundles {
+			args = append(args, "--patches", "/work/bundle-"+strconv.Itoa(i)+".mpp")
+		}
+		if len(r.Architectures) > 0 {
+			args = append(args, "--striplibs", strings.Join(r.Architectures, ","))
+		}
+		watch := &optionLog{out: out}
+		if err := e.jailed(ctx, work, args, watch); err != nil {
+			return EngineReport{}, errors.New("patching failed; see build log")
+		}
+		if watch.invalid {
+			return EngineReport{}, errors.New("Morphe rejected a requested option value; see build log")
+		}
+		data, err := readRegular(filepath.Join(work, "report.json"), 8<<20)
+		if err != nil {
+			return EngineReport{}, fmt.Errorf("missing patch report: %w", err)
+		}
+		var rep EngineReport
+		if err = json.Unmarshal(data, &rep); err != nil {
+			return EngineReport{}, err
+		}
+		return rep, nil
 	}
-	if len(r.Architectures) > 0 {
-		args = append(args, "--striplibs", strings.Join(r.Architectures, ","))
-	}
-	watch := &optionLog{out: out}
-	if err := e.jailed(ctx, work, args, watch); err != nil {
-		return report, errors.New("patching failed; see build log")
-	}
-	if watch.invalid {
-		return report, errors.New("Morphe rejected a requested option value; see build log")
-	}
-	data, err := readRegular(filepath.Join(work, "report.json"), 8<<20)
+
+	report, err = runPatch(false)
 	if err != nil {
-		return report, fmt.Errorf("missing patch report: %w", err)
-	}
-	if err = json.Unmarshal(data, &report); err != nil {
 		return report, err
 	}
 	if err = validateReport(r, report); err != nil {
-		return report, err
+		// Some patch bundles pin a single DPI versionCode for a versionName while mirrors
+		// (e.g. APKPure) serve another DPI versionCode of the exact same versionName and ABI.
+		// When packageName and versionName already match and no patch failed, retry with --force;
+		// validateReport still enforces that every requested patch applies cleanly with 0 failures.
+		if r.VersionCode > 0 && report.Success && len(report.FailedPatches) == 0 &&
+			report.PackageName == r.PackageName && report.PackageVersion == r.Version {
+			fmt.Fprintln(out, "Retrying with --force for alternate DPI versionCode of matching version")
+			report, err = runPatch(true)
+			if err != nil {
+				return report, err
+			}
+			if err = validateReport(r, report); err != nil {
+				return report, err
+			}
+		} else {
+			return report, err
+		}
 	}
 	return report, nil
 }
@@ -379,6 +408,121 @@ func validateReport(r BuildRequest, report EngineReport) error {
 		}
 	}
 	return nil
+}
+
+func (e *javaEngine) VerifyInputAPK(ctx context.Context, path string) ([]string, error) {
+	if !isSplitAPKArchive(path) {
+		return e.verifySingleAPKCerts(ctx, path)
+	}
+	zr, err := zip.OpenReader(path)
+	if err != nil {
+		return nil, fmt.Errorf("invalid split APK archive: %w", err)
+	}
+	defer zr.Close()
+	tmpDir, err := os.MkdirTemp(filepath.Join(e.c.DataDir, "tmp"), "verify-splits-")
+	if err != nil {
+		return nil, err
+	}
+	defer os.RemoveAll(tmpDir)
+
+	var commonCerts []string
+	verifiedCount := 0
+	for i, f := range zr.File {
+		if f.FileInfo().IsDir() || !strings.HasSuffix(strings.ToLower(f.Name), ".apk") {
+			continue
+		}
+		if f.UncompressedSize64 > 512<<20 {
+			return nil, errors.New("split APK entry exceeds size limit")
+		}
+		splitPath := filepath.Join(tmpDir, fmt.Sprintf("split-%d.apk", i))
+		rc, err := f.Open()
+		if err != nil {
+			return nil, err
+		}
+		outFile, err := os.OpenFile(splitPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0600)
+		if err != nil {
+			rc.Close()
+			return nil, err
+		}
+		_, copyErr := io.Copy(outFile, io.LimitReader(rc, (512<<20)+1))
+		closeErr := outFile.Close()
+		rc.Close()
+		if copyErr != nil {
+			return nil, copyErr
+		}
+		if closeErr != nil {
+			return nil, closeErr
+		}
+		certs, err := e.verifySingleAPKCerts(ctx, splitPath)
+		os.Remove(splitPath)
+		if err != nil {
+			return nil, fmt.Errorf("split %s failed signature verification: %w", filepath.Base(f.Name), err)
+		}
+		if verifiedCount == 0 {
+			commonCerts = certs
+		} else {
+			commonCerts = intersectCerts(commonCerts, certs)
+			if len(commonCerts) == 0 {
+				return nil, fmt.Errorf("split %s is signed by a different certificate than the base APK", filepath.Base(f.Name))
+			}
+		}
+		verifiedCount++
+	}
+	if verifiedCount == 0 {
+		return nil, errors.New("split archive contains no APK entries")
+	}
+	return commonCerts, nil
+}
+
+func (e *javaEngine) verifySingleAPKCerts(ctx context.Context, apkPath string) ([]string, error) {
+	c := e.c
+	jvmArgs := []string{"-Xmx" + strconv.Itoa(c.BuildMemoryMB/2) + "m", "-XX:ActiveProcessorCount=" + strconv.Itoa(c.BuildCPUs)}
+	verify := append(jvmArgs, "-cp", c.SignerClasspath, "com.android.apksigner.ApkSignerTool", "verify", "--print-certs", apkPath)
+	var out bytes.Buffer
+	if err := runProcess(ctx, c.Java, verify, minimalEnv(), &out); err != nil {
+		return nil, errors.New("APK cryptographic signature verification failed")
+	}
+	certs := parseAPKSignerCerts(out.String())
+	if len(certs) == 0 {
+		return nil, errors.New("could not extract signing certificate SHA-256 from APK")
+	}
+	return certs, nil
+}
+
+func parseAPKSignerCerts(output string) []string {
+	var certs []string
+	seen := map[string]bool{}
+	for _, line := range strings.Split(output, "\n") {
+		lower := strings.ToLower(strings.TrimSpace(line))
+		// Ignore Google Play SourceStamp certs; only collect APK signer certificates
+		// (including v3/v3.1 rotated signing lineages).
+		if strings.HasPrefix(lower, "source stamp") {
+			continue
+		}
+		const marker = "certificate sha-256 digest:"
+		if idx := strings.Index(lower, marker); idx >= 0 {
+			digest := strings.TrimSpace(lower[idx+len(marker):])
+			if digestRE.MatchString(digest) && !seen[digest] {
+				seen[digest] = true
+				certs = append(certs, digest)
+			}
+		}
+	}
+	return certs
+}
+
+func intersectCerts(a, b []string) []string {
+	set := make(map[string]bool, len(b))
+	for _, c := range b {
+		set[c] = true
+	}
+	var out []string
+	for _, c := range a {
+		if set[c] {
+			out = append(out, c)
+		}
+	}
+	return out
 }
 
 func (e *javaEngine) Sign(ctx context.Context, input, output string, out io.Writer) error {

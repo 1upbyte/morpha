@@ -15,10 +15,12 @@ import (
 
 // Config is deliberately flat: every JSON key has a MORPHA_UPPERCASE_KEY override.
 type Config struct {
-	Listen             string            `json:"listen"`
-	DataDir            string            `json:"data_dir"`
-	ProxyURL           string            `json:"proxy_url"`
-	MaxParallelBuilds  int               `json:"max_parallel_builds"`
+	Listen             string              `json:"listen"`
+	DataDir            string              `json:"data_dir"`
+	ProxyURL           string              `json:"proxy_url"`
+	APKPureURL         string              `json:"apkpure_url"`
+	TrustedSignatures  map[string][]string `json:"trusted_signatures"`
+	MaxParallelBuilds  int                 `json:"max_parallel_builds"`
 	BuildMemoryMB      int               `json:"build_memory_mb"`
 	BuildCPUs          int               `json:"build_cpus"`
 	BuildTimeoutSecs   int               `json:"build_timeout_seconds"`
@@ -43,14 +45,14 @@ type Config struct {
 
 func defaults() Config {
 	return Config{
-		Listen: ":8080", DataDir: "/data", MaxParallelBuilds: 2,
+		Listen: ":8080", DataDir: "/data", APKPureURL: defaultAPKPureURL, MaxParallelBuilds: 2,
 		BuildMemoryMB: 4096, BuildCPUs: 2, BuildTimeoutSecs: 1800,
 		KeepVersions: 2, ExpiryDays: 30, CleanupIntervalSec: 3600, MaxLogBytes: 2 << 20,
 		Tokens: map[string]string{}, NSJail: "/usr/local/bin/nsjail",
 		SandboxRoot: "/opt/morpha/rootfs", SandboxPolicy: "/opt/morpha/worker.policy",
 		SandboxConfig: "/opt/morpha/worker.cfg",
 		Java:          "/opt/java/openjdk/bin/java", PatcherJar: "/opt/morpha/patcher.jar",
-		SignerClasspath: "/opt/morpha/apksigner.jar:/opt/morpha/apksig.jar:/opt/morpha/bcprov.jar",
+		SignerClasspath: "/opt/morpha/apksigner.jar:/opt/morpha/bcprov.jar",
 		KeystoreType:    "PKCS12", KeystoreAlias: "Morphe",
 	}
 }
@@ -112,6 +114,16 @@ func loadConfig(path string) (Config, error) {
 	for name, secret := range c.Tokens {
 		if !validName.MatchString(name) || !validSecret(secret) {
 			return c, errors.New("token names must be 1-64 simple characters and secrets at least 32 characters without whitespace")
+		}
+	}
+	for pkg, sigs := range c.TrustedSignatures {
+		if !packageRE.MatchString(pkg) || len(sigs) == 0 {
+			return c, errors.New("trusted_signatures keys must be valid package names with at least one SHA-256 digest")
+		}
+		for _, sig := range sigs {
+			if !digestRE.MatchString(sig) {
+				return c, errors.New("trusted_signatures values must be 64 hexadecimal SHA-256 digests")
+			}
 		}
 	}
 	return c, nil

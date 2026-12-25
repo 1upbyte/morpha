@@ -9,6 +9,7 @@ import androidx.work.WorkInfo
 import androidx.work.WorkManager
 import app.morphe.manager.data.platform.Filesystem
 import app.morphe.manager.data.room.AppDatabase
+import app.morphe.manager.data.room.apps.installed.InstallType
 import app.morphe.manager.data.room.bundles.PatchBundleEntity
 import app.morphe.manager.data.room.bundles.Source
 import app.morphe.manager.domain.batch.*
@@ -99,8 +100,11 @@ class RemoteDeliveryDeviceTest {
         }
         server.start()
         koin.get<RemoteCredentialsStore>().save(server.url("/").toString(), "integration-token")
-        submitted = RemoteBuildRequest("app.morpha.fixture", "2.0", RemoteInput(server.url("/stock.apk").toString()),
-            listOf(RemoteBundle("integration", "1.0", server.url("/fixture.mpp").toString(), patches = listOf(RemotePatch("Integration patch")))))
+        submitted = RemoteBuildRequest(
+            packageName = "app.morpha.fixture",
+            version = "2.0",
+            patchBundles = listOf(RemoteBundle("integration", "1.0", server.url("/fixture.mpp").toString(), patches = listOf(RemotePatch("Integration patch"))))
+        )
     }
 
     @After fun tearDown() {
@@ -189,7 +193,6 @@ class RemoteDeliveryDeviceTest {
         db.patchBundleDao().upsert(PatchBundleEntity(42, "Integration patches", versionHash = "1.0",
             source = Source.Remote(Url(server.url("/patches.json").toString())), sortOrder = 0))
         koin.get<PatchBundleRepository>().reload()
-        koin.get<ApkUrlResolver>().rememberUrl("app.morpha.fixture", "2.0", submitted.apk.url)
         val coordinator = koin.get<BatchPatchCoordinator>()
         coordinator.enqueue(listOf(BatchTarget("app.morpha.fixture")))
         awaitCondition("Batch did not finish resolving real patch metadata") { coordinator.state.value?.phase == BatchPhase.PREFLIGHT }
@@ -202,7 +205,42 @@ class RemoteDeliveryDeviceTest {
         }
         assertEquals(1, coordinator.state.value!!.succeeded, coordinator.state.value.toString())
         assertEquals(listOf("Integration patch"), requests.single().patchBundles.single().patches.map { it.name })
-        assertEquals(submitted.apk.url, requests.single().apk.url)
+        assertNull(requests.single().apk, "Client should let morpha-server fetch the stock APK automatically")
+        awaitDelivered()
+    }
+
+    @Test fun autoUpdateCoordinatorSubmitsWithoutAnySavedApkUrl() = runBlocking {
+        val fs = koin.get<Filesystem>()
+        val directory = fs.patchBundlesDir.resolve("42").apply { mkdirs() }
+        directory.resolve("patches.jar").setWritable(true)
+        instrumentation.context.assets.open("fixture.mpp").use { input ->
+            directory.resolve("patches.jar").outputStream().use { input.copyTo(it) }
+        }
+        directory.resolve("patches.jar").setReadOnly()
+        directory.resolve("download-url").writeText("1.0\n${server.url("/fixture.mpp")}")
+        db.patchBundleDao().upsert(PatchBundleEntity(42, "Integration patches", versionHash = "1.0",
+            source = Source.Remote(Url(server.url("/patches.json").toString())), sortOrder = 0))
+        koin.get<PatchBundleRepository>().reload()
+        val original = File(app.cacheDir, "integration-original-auto.apk").apply {
+            instrumentation.context.assets.open("original.apk").use { input ->
+                outputStream().use { input.copyTo(it) }
+            }
+        }
+        koin.get<InstalledAppRepository>().recordPatchedBuild(
+            apk = original,
+            currentPackageName = "app.morpha.fixture",
+            originalPackageName = "app.morpha.fixture",
+            isClone = false,
+            version = "1.0",
+            installType = InstallType.DEFAULT,
+            patchSelection = mapOf(42 to setOf("Integration patch"))
+        )
+        koin.get<PreferencesManager>().remoteAutoBuildEnabled.update(true)
+        val count = koin.get<RemoteAutoUpdateCoordinator>().checkAndSubmitUpdates()
+        assertEquals(1, count, "Expected auto-update coordinator to submit without any saved APK URL")
+        assertEquals("app.morpha.fixture", requests.single().packageName)
+        assertEquals("2.0", requests.single().version)
+        assertNull(requests.single().apk)
         awaitDelivered()
     }
 }

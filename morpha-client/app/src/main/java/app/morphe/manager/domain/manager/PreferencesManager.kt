@@ -119,9 +119,6 @@ class PreferencesManager(
     /** Base URL of the morpha-server remote builder (http:// or https://). */
     val remoteServerUrl = stringPreference("remote_server_url", "")
 
-    /** Optional JSON APK catalog URLs mapping package_name + version to direct public APK URLs. */
-    val remoteApkCatalogUrls = stringSetPreference("remote_apk_catalog_urls", emptySet())
-
     /** Whether background update checks automatically submit remote builds and download/install updates (opt-out). */
     val remoteAutoBuildEnabled = booleanPreference("remote_auto_build_enabled", true)
 

@@ -6,18 +6,13 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
-import app.morphe.manager.data.room.remote.SavedApkUrl
 import app.morphe.manager.domain.manager.PreferencesManager
 import app.morphe.manager.notification.UpdateNotificationDelivery
-import app.morphe.manager.remote.ApkUrlResolver
 import app.morphe.manager.remote.MorphaServerClient
 import app.morphe.manager.remote.RemoteCredentialsStore
 import app.morphe.manager.remote.isInsecureHttpUrl
 import app.morphe.manager.remote.normalizeServerUrl
 import app.morphe.manager.remote.validateHttpUrl
-import kotlinx.coroutines.flow.SharingStarted
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
 sealed interface ConnectionTestState {
@@ -31,7 +26,6 @@ class RemoteBuilderSettingsViewModel(
     val prefs: PreferencesManager,
     private val credentialsStore: RemoteCredentialsStore,
     private val serverClient: MorphaServerClient,
-    private val apkUrlResolver: ApkUrlResolver,
     private val updateDelivery: UpdateNotificationDelivery
 ) : ViewModel() {
 
@@ -44,20 +38,11 @@ class RemoteBuilderSettingsViewModel(
     var testState by mutableStateOf<ConnectionTestState>(ConnectionTestState.Idle)
         private set
 
-    var catalogStatusMessage by mutableStateOf<String?>(null)
-        private set
-
-    var refreshingCatalogs by mutableStateOf(false)
-        private set
-
     val isHttpWarningVisible: Boolean
         get() = isInsecureHttpUrl(serverUrlInput)
 
     val primaryDeviceAbi: String
         get() = Build.SUPPORTED_ABIS?.firstOrNull().orEmpty()
-
-    val savedApkUrls: StateFlow<List<SavedApkUrl>> = apkUrlResolver.observeSavedUrls()
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     fun onServerUrlChange(value: String) {
         serverUrlInput = value
@@ -112,47 +97,6 @@ class RemoteBuilderSettingsViewModel(
     fun setOptimizeArchitecture(enabled: Boolean) {
         viewModelScope.launch {
             prefs.stripUnusedNativeLibs.update(enabled)
-        }
-    }
-
-    fun addCatalogUrl(rawUrl: String): String? {
-        val valid = validateHttpUrl(rawUrl)
-            ?: return "Enter a valid http:// or https:// catalog URL."
-        viewModelScope.launch {
-            val current = prefs.remoteApkCatalogUrls.get()
-            prefs.remoteApkCatalogUrls.update(current + valid)
-            refreshCatalogs()
-        }
-        return null
-    }
-
-    fun removeCatalogUrl(url: String) {
-        viewModelScope.launch {
-            val current = prefs.remoteApkCatalogUrls.get()
-            prefs.remoteApkCatalogUrls.update(current - url)
-            apkUrlResolver.clearCatalogCache()
-        }
-    }
-
-    fun refreshCatalogs() {
-        if (refreshingCatalogs) return
-        viewModelScope.launch {
-            refreshingCatalogs = true
-            catalogStatusMessage = null
-            try {
-                val count = apkUrlResolver.refreshCatalogs()
-                catalogStatusMessage = "Loaded $count catalog entry(ies)."
-            } catch (e: Exception) {
-                catalogStatusMessage = e.message ?: "Catalog refresh failed."
-            } finally {
-                refreshingCatalogs = false
-            }
-        }
-    }
-
-    fun deleteSavedApkUrl(entry: SavedApkUrl) {
-        viewModelScope.launch {
-            apkUrlResolver.removeSavedUrl(entry.packageName, entry.version)
         }
     }
 }

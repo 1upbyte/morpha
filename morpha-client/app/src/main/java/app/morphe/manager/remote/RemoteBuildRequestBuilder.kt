@@ -16,6 +16,13 @@ import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonPrimitive
 
 private val SUPPORTED_REMOTE_ABIS = setOf("arm64-v8a", "armeabi-v7a", "x86", "x86_64")
+private val SHA256_HEX_REGEX = Regex("^[a-fA-F0-9]{64}$")
+
+internal fun normalizeOptionalSha256(raw: String?): String? {
+    val clean = raw?.trim().orEmpty()
+    if (clean.isEmpty()) return null
+    return clean.lowercase().takeIf { SHA256_HEX_REGEX.matches(it) }
+}
 
 /**
  * Converts Morphe Manager's patch selections, options, and remote patch bundles into the exact
@@ -28,16 +35,11 @@ class RemoteBuildRequestBuilder(
     suspend fun build(
         packageName: String,
         version: String,
-        apkUrl: String,
-        apkSha256: String?,
         selectedPatches: PatchSelection,
         options: Options,
+        versionCode: Long? = null,
         deviceAbis: List<String> = Build.SUPPORTED_ABIS?.toList().orEmpty()
     ): RemoteBuildRequest = withContext(Dispatchers.IO) {
-        val cleanApkUrl = validateHttpUrl(apkUrl)
-            ?: throw IllegalArgumentException("A valid direct public http:// or https:// APK URL is required.")
-        val cleanApkSha = normalizeOptionalSha256(apkSha256)
-
         val sourcesByUid = patchBundleRepository.sources.first().associateBy { it.uid }
         val bundles = mutableListOf<RemoteBundle>()
         val seenPatchNamesLower = mutableSetOf<String>()
@@ -100,12 +102,20 @@ class RemoteBuildRequestBuilder(
             null
         }
 
+        val expectedSignatures = patchBundleRepository.appMetadata.value[packageName]
+            ?.signatures
+            ?.mapNotNull { normalizeOptionalSha256(it) }
+            ?.distinct()
+            ?.sorted()
+            ?.takeIf { it.isNotEmpty() }
+
         RemoteBuildRequest(
             packageName = packageName,
             version = version,
-            apk = RemoteInput(url = cleanApkUrl, sha256 = cleanApkSha),
+            versionCode = versionCode?.takeIf { it > 0L },
             patchBundles = bundles.sortedBy { it.source },
-            architectures = architectures
+            architectures = architectures,
+            expectedSignatures = expectedSignatures
         )
     }
 

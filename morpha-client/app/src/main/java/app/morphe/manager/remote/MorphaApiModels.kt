@@ -29,9 +29,11 @@ data class RemoteBundle(
 data class RemoteBuildRequest(
     @SerialName("package_name") val packageName: String,
     val version: String,
-    val apk: RemoteInput,
+    @SerialName("version_code") val versionCode: Long? = null,
+    val apk: RemoteInput? = null,
     @SerialName("patch_bundles") val patchBundles: List<RemoteBundle>,
-    val architectures: List<String>? = null
+    val architectures: List<String>? = null,
+    @SerialName("expected_signatures") val expectedSignatures: List<String>? = null
 )
 
 @Serializable
@@ -101,20 +103,6 @@ data class RemoteJobListResponse(
 @Serializable
 data class RemoteApiErrorBody(
     val error: String = ""
-)
-
-@Serializable
-data class RemoteCatalogDocument(
-    val apps: List<RemoteCatalogEntry> = emptyList()
-)
-
-@Serializable
-data class RemoteCatalogEntry(
-    @SerialName("package_name") val packageName: String,
-    val version: String,
-    val url: String,
-    val sha256: String? = null,
-    val architectures: List<String>? = null
 )
 
 data class RemoteLogChunk(

@@ -42,7 +42,6 @@ import app.morphe.manager.ui.model.HomeAppItem
 import app.morphe.manager.ui.model.NewSourceOptions
 import app.morphe.manager.ui.model.SourceScope
 import app.morphe.manager.ui.screen.patcher.UnusableOptionPathsDialog
-import app.morphe.manager.ui.screen.remote.RemoteApkUrlDialog
 import app.morphe.manager.ui.screen.settings.SettingsNavigation
 import app.morphe.manager.ui.screen.settings.SettingsSubpage
 import app.morphe.manager.ui.screen.settings.system.PrePatchInstallerDialog
@@ -199,25 +198,6 @@ private fun DialogHostScope.PatchFlowDialog(
             onDismiss = dismiss,
             isPrimaryDestructive = false
         )
-
-        is HomeDialog.RemoteApkUrl -> {
-            val activeSession = session ?: return
-            RemoteApkUrlDialog(
-                appName = activeSession.appName,
-                packageName = dialog.packageName,
-                compatibleVersions = activeSession.compatibleVersions,
-                initialVersion = dialog.initialVersion,
-                initialUrl = dialog.initialUrl,
-                initialSha256 = dialog.initialSha256,
-                initialSource = dialog.initialSource,
-                isExpertMode = homeViewModel.prefs.useExpertMode.getBlocking(),
-                onResolveForVersion = { ver -> flow.resolveApkUrlForVersion(dialog.packageName, ver) },
-                onDismiss = flow::backFromApkSource,
-                onConfirm = { ver, url, sha ->
-                    flow.handleRemoteApkUrlSelection(dialog.packageName, ver, url, sha)
-                }
-            )
-        }
 
         // Dialog 1: APK availability
         HomeDialog.ApkAvailability -> ApkAvailabilityDialog(

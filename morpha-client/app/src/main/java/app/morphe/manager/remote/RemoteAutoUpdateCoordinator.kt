@@ -25,8 +25,7 @@ import kotlinx.coroutines.flow.first
  * Evaluates tracked apps for patch or app-version updates and automatically submits remote builds
  * to morpha-server when opt-out automatic updates are enabled.
  *
- * Never downloads stock APKs on the phone; only submits when a direct public HTTP(S) APK URL is
- * resolved from remembered URLs or configured JSON catalogs.
+ * The server resolves and downloads stock APKs directly; this phone never downloads stock APKs.
  */
 class RemoteAutoUpdateCoordinator(
     private val app: Application,
@@ -37,7 +36,6 @@ class RemoteAutoUpdateCoordinator(
     private val appPatchUpdateChecker: AppPatchUpdateChecker,
     private val versionCatalog: AppVersionCatalog,
     private val savedConfiguration: SavedPatchConfiguration,
-    private val apkUrlResolver: ApkUrlResolver,
     private val requestBuilder: RemoteBuildRequestBuilder,
     private val remoteBuildRepository: RemoteBuildRepository
 ) {
@@ -68,48 +66,26 @@ class RemoteAutoUpdateCoordinator(
 
         for (installed in installedApps) {
             val hasPatchUpdate = !patchUpdates[installed.currentPackageName].isNullOrEmpty()
-            val recommendedVersion = versionsByPkg[installed.originalPackageName]
+            val offeredTargets = versionsByPkg[installed.originalPackageName]
                 .orEmpty()
                 .offered()
-                .recommendedEntry()
-                ?.target
-                ?.version
+            val recommendedEntry = offeredTargets.recommendedEntry()
+            val recommendedVersion = recommendedEntry?.target?.version
             val hasNewerAppVersion = recommendedVersion != null &&
                 installed.version.isNotBlank() &&
                 compareVersions(recommendedVersion, installed.version) > 0
 
             if (!hasPatchUpdate && !hasNewerAppVersion) continue
 
-            // Prefer the newly supported app version when we have a public URL for it; otherwise
-            // rebuild the currently installed version if patches updated for it.
-            val candidateVersions = buildList {
-                if (hasNewerAppVersion && recommendedVersion != null) add(recommendedVersion)
-                if (hasPatchUpdate && installed.version.isNotBlank()) add(installed.version)
-            }.distinct()
+            val chosenVersion = when {
+                hasNewerAppVersion && recommendedVersion != null -> recommendedVersion
+                hasPatchUpdate && installed.version.isNotBlank() -> installed.version
+                else -> recommendedVersion
+            } ?: continue
 
-            var chosenVersion: String? = null
-            var resolvedApk: ResolvedApkUrl? = null
-            for (ver in candidateVersions) {
-                val resolved = apkUrlResolver.resolve(
-                    packageName = installed.originalPackageName,
-                    version = ver,
-                    preferredAbis = deviceAbis
-                )
-                if (resolved != null) {
-                    chosenVersion = ver
-                    resolvedApk = resolved
-                    break
-                }
-            }
-
-            if (chosenVersion == null || resolvedApk == null) {
-                Log.d(
-                    LOG_TAG,
-                    "RemoteAutoUpdateCoordinator: update available for ${installed.originalPackageName} " +
-                        "($candidateVersions) but no public APK URL is saved or in catalog"
-                )
-                continue
-            }
+            val targetEntry = offeredTargets.firstOrNull { it.target.version == chosenVersion }
+                ?: recommendedEntry
+            val targetVersionCode = targetEntry?.abiBuild(Build.SUPPORTED_ABIS)?.versionCode?.toLong()
 
             if (activeJobs.any { it.packageName == installed.originalPackageName && it.version == chosenVersion }) {
                 Log.d(
@@ -123,7 +99,7 @@ class RemoteAutoUpdateCoordinator(
                 val submitted = submitAutoBuildForApp(
                     installed = installed,
                     targetVersion = chosenVersion,
-                    resolvedApk = resolvedApk,
+                    targetVersionCode = targetVersionCode,
                     arch = arch,
                     deviceAbis = deviceAbis
                 )
@@ -144,7 +120,7 @@ class RemoteAutoUpdateCoordinator(
     private suspend fun submitAutoBuildForApp(
         installed: InstalledApp,
         targetVersion: String,
-        resolvedApk: ResolvedApkUrl,
+        targetVersionCode: Long?,
         arch: app.morphe.patcher.patch.ApkArchitecture,
         deviceAbis: List<String>
     ): Boolean {
@@ -173,10 +149,9 @@ class RemoteAutoUpdateCoordinator(
         val request = requestBuilder.build(
             packageName = installed.originalPackageName,
             version = targetVersion,
-            apkUrl = resolvedApk.url,
-            apkSha256 = resolvedApk.sha256,
             selectedPatches = selection,
             options = options,
+            versionCode = targetVersionCode,
             deviceAbis = deviceAbis
         )
 

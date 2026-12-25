@@ -23,10 +23,12 @@ class RemoteRecoveryDeviceTest {
         koin.get<RemoteCredentialsStore>().save(endpoint, "recovery-token")
         koin.get<PreferencesManager>().remoteAutoBuildEnabled.update(false)
         val repo = koin.get<RemoteBuildRepository>()
-        val request = RemoteBuildRequest("app.morpha.fixture", "2.0",
-            RemoteInput("https://example.org/stock.apk"),
-            listOf(RemoteBundle("recovery", "1.0", "https://example.org/patches.mpp",
-                patches = listOf(RemotePatch("Integration patch")))))
+        val request = RemoteBuildRequest(
+            packageName = "app.morpha.fixture",
+            version = "2.0",
+            patchBundles = listOf(RemoteBundle("recovery", "1.0", "https://example.org/patches.mpp",
+                patches = listOf(RemotePatch("Integration patch"))))
+        )
         val response = repo.submitBuild(request)
         assertEquals(id, response.job.id)
         assertTrue(repo.getJob(id)!!.deliveryPending)

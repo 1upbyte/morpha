@@ -52,6 +52,8 @@ func openStore(dir string) (*Store, error) {
 	CREATE TABLE IF NOT EXISTS cache(
 	 key TEXT PRIMARY KEY, family TEXT NOT NULL, version TEXT NOT NULL, digest TEXT NOT NULL,
 	 created_at INTEGER NOT NULL, last_used_at INTEGER NOT NULL);
+	CREATE TABLE IF NOT EXISTS package_signatures(
+	 package_name TEXT PRIMARY KEY, cert_sha256 TEXT NOT NULL, first_seen_at INTEGER NOT NULL);
 	PRAGMA user_version=1;`)
 	if err != nil {
 		db.Close()
@@ -203,6 +205,49 @@ func (s *Store) finish(id, status, message string, result any) error {
 func (s *Store) fetched(id string) error {
 	_, err := s.db.Exec(`UPDATE jobs SET last_fetch_at=? WHERE id=?`, time.Now().Unix(), id)
 	return err
+}
+
+// checkOrPinSignature enforces TOFU for a package's upstream signing certificate(s).
+// Returns (true, pinnedCert, nil) if newly pinned, (false, matchedCert, nil) if matched existing pin, or an error on mismatch.
+func (s *Store) checkOrPinSignature(ctx context.Context, pkg string, certs []string) (bool, string, error) {
+	if len(certs) == 0 {
+		return false, "", errors.New("no signing certificates provided")
+	}
+	matchesExisting := func(existing string) bool {
+		for _, c := range certs {
+			if c == existing {
+				return true
+			}
+		}
+		return false
+	}
+	var existing string
+	err := s.db.QueryRowContext(ctx, `SELECT cert_sha256 FROM package_signatures WHERE package_name=?`, pkg).Scan(&existing)
+	if err == nil {
+		if !matchesExisting(existing) {
+			return false, "", fmt.Errorf("stock APK signing certificate %s does not match previously pinned certificate %s for %s", certs[0], existing, pkg)
+		}
+		return false, existing, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return false, "", err
+	}
+	res, err := s.db.ExecContext(ctx, `INSERT INTO package_signatures(package_name,cert_sha256,first_seen_at) VALUES(?,?,?) ON CONFLICT(package_name) DO NOTHING`, pkg, certs[0], time.Now().Unix())
+	if err != nil {
+		return false, "", err
+	}
+	n, _ := res.RowsAffected()
+	if n > 0 {
+		return true, certs[0], nil
+	}
+	// Concurrent writer pinned it first; verify against what they pinned.
+	if err = s.db.QueryRowContext(ctx, `SELECT cert_sha256 FROM package_signatures WHERE package_name=?`, pkg).Scan(&existing); err != nil {
+		return false, "", err
+	}
+	if !matchesExisting(existing) {
+		return false, "", fmt.Errorf("stock APK signing certificate %s does not match previously pinned certificate %s for %s", certs[0], existing, pkg)
+	}
+	return false, existing, nil
 }
 
 // File deletion is coordinated by Service.files, never by SQLite alone.

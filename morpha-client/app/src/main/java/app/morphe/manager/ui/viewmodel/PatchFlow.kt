@@ -35,9 +35,7 @@ import app.morphe.manager.patcher.patch.*
 import app.morphe.manager.patcher.patch.PatchBundleInfo.Extensions.otherBuildPatchesByUid
 import app.morphe.manager.patcher.patch.PatchBundleInfo.Extensions.patchNamesByUid
 import app.morphe.manager.patcher.runtime.PatcherProcesses
-import app.morphe.manager.remote.ApkUrlResolver
 import app.morphe.manager.remote.RemoteCredentialsStore
-import app.morphe.manager.remote.ResolvedApkUrl
 import app.morphe.manager.ui.model.*
 import app.morphe.manager.ui.model.navigation.Patcher
 import app.morphe.manager.ui.screen.home.buildText
@@ -156,8 +154,7 @@ class PatchFlow(
     private val patcherProcesses: PatcherProcesses,
     private val runPlanner: RunPlanner,
     downloadedApkFinder: DownloadedApkFinder,
-    private val remoteCredentialsStore: RemoteCredentialsStore,
-    private val apkUrlResolver: ApkUrlResolver
+    private val remoteCredentialsStore: RemoteCredentialsStore
 ) : ApkDownloadHelperHost {
     /** The dialogs the flow has open, see [HomeDialog]. */
     val dialogs = HomeDialogStack()
@@ -397,51 +394,23 @@ class PatchFlow(
 
         val current = session ?: return
         val targetVersion = current.requestedVersion
+            ?: current.selectedVersion?.target?.version
             ?: current.compatibleVersions.firstOrNull()?.target?.version
             ?: ""
-        val resolved = targetVersion.takeIf { it.isNotBlank() }?.let { ver ->
-            apkUrlResolver.resolve(packageName, ver)
+        if (targetVersion.isBlank()) {
+            messages.show("No compatible app version is declared by the selected patch sources.")
+            endRun()
+            return
         }
-
-        dialogs.advanceTo(
-            HomeDialog.RemoteApkUrl(
-                packageName = packageName,
-                initialVersion = targetVersion,
-                initialUrl = resolved?.url.orEmpty(),
-                initialSha256 = resolved?.sha256.orEmpty(),
-                initialSource = resolved?.source
-            )
+        val targetEntry = current.compatibleVersions.firstOrNull { it.target.version == targetVersion }
+            ?: current.selectedVersion
+        val versionCode = targetEntry?.abiBuild(Build.SUPPORTED_ABIS)?.versionCode?.toLong()
+        val selectedApp = SelectedApp.Remote(
+            packageName = packageName,
+            version = targetVersion,
+            versionCode = versionCode
         )
-    }
-
-    suspend fun resolveApkUrlForVersion(packageName: String, version: String): ResolvedApkUrl? =
-        apkUrlResolver.resolve(packageName, version)
-
-    fun handleRemoteApkUrlSelection(
-        packageName: String,
-        version: String,
-        url: String,
-        sha256: String?
-    ) {
-        scope.launch {
-            processingApkSelection = true
-            try {
-                apkUrlResolver.rememberUrl(packageName, version, url, sha256)
-                val selectedApp = SelectedApp.Remote(
-                    packageName = packageName,
-                    version = version,
-                    apkUrl = url,
-                    apkSha256 = sha256
-                )
-                processSelectedApp(selectedApp, skipFileChecks = true)
-            } catch (e: Exception) {
-                Log.e(LOG_TAG, "Failed to prepare remote build selection", e)
-                messages.show(e.message ?: "Invalid APK URL")
-                endRun()
-            } finally {
-                processingApkSelection = false
-            }
-        }
+        processSelectedApp(selectedApp, skipFileChecks = true)
     }
 
     /**

@@ -28,11 +28,13 @@ type Bundle struct {
 	Patches []Patch `json:"patches"`
 }
 type BuildRequest struct {
-	PackageName   string   `json:"package_name"`
-	Version       string   `json:"version"`
-	APK           Input    `json:"apk"`
-	Bundles       []Bundle `json:"patch_bundles"`
-	Architectures []string `json:"architectures,omitempty"`
+	PackageName        string   `json:"package_name"`
+	Version            string   `json:"version"`
+	VersionCode        int64    `json:"version_code,omitempty"`
+	APK                Input    `json:"apk,omitempty"`
+	Bundles            []Bundle `json:"patch_bundles"`
+	Architectures      []string `json:"architectures,omitempty"`
+	ExpectedSignatures []string `json:"expected_signatures,omitempty"`
 }
 
 var packageRE = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z][a-zA-Z0-9_]*)+$`)
@@ -43,10 +45,21 @@ func (r *BuildRequest) normalize() error {
 	if !packageRE.MatchString(r.PackageName) || r.Version == "" || len(r.Version) > 128 {
 		return errors.New("package_name and version are required")
 	}
+	if r.VersionCode < 0 {
+		return errors.New("version_code must be non-negative")
+	}
 	if len(r.Bundles) == 0 || len(r.Bundles) > 16 {
 		return errors.New("1-16 patch_bundles are required")
 	}
-	inputs := []*Input{&r.APK}
+	inputs := []*Input{}
+	if r.APK.URL != "" {
+		inputs = append(inputs, &r.APK)
+	} else if r.APK.SHA256 != "" {
+		if !digestRE.MatchString(r.APK.SHA256) {
+			return errors.New("sha256 must be 64 hexadecimal characters")
+		}
+		r.APK.SHA256 = strings.ToLower(r.APK.SHA256)
+	}
 	sources, names := map[string]bool{}, map[string]bool{}
 	total := 0
 	for i := range r.Bundles {
@@ -102,6 +115,25 @@ func (r *BuildRequest) normalize() error {
 		seen[a] = true
 	}
 	sort.Strings(r.Architectures)
+	if len(r.ExpectedSignatures) > 16 {
+		return errors.New("too many expected_signatures")
+	}
+	if len(r.ExpectedSignatures) > 0 {
+		seenSig := map[string]bool{}
+		cleanSigs := make([]string, 0, len(r.ExpectedSignatures))
+		for _, sig := range r.ExpectedSignatures {
+			if !digestRE.MatchString(sig) {
+				return errors.New("expected_signatures must be 64 hexadecimal SHA-256 digests")
+			}
+			lower := strings.ToLower(sig)
+			if !seenSig[lower] {
+				seenSig[lower] = true
+				cleanSigs = append(cleanSigs, lower)
+			}
+		}
+		sort.Strings(cleanSigs)
+		r.ExpectedSignatures = cleanSigs
+	}
 	return nil
 }
 
@@ -116,7 +148,7 @@ func randomID() string {
 }
 
 func (r BuildRequest) family() string {
-	r.Version, r.APK = "", Input{}
+	r.Version, r.VersionCode, r.APK = "", 0, Input{}
 	r.Bundles = append([]Bundle(nil), r.Bundles...)
 	for i := range r.Bundles {
 		r.Bundles[i].Version = ""

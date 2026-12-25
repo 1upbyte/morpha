@@ -61,14 +61,11 @@ sealed interface BatchApkSource {
     val version: String
     val versionCode: Long?
 
-    /** Public APK URL fetched by the remote builder; no stock APK is staged on the phone. */
+    /** Target version whose stock APK is fetched automatically by morpha-server. */
     data class Remote(
-        val url: String,
         override val version: String,
-        val sha256: String? = null
-    ) : BatchApkSource {
         override val versionCode: Long? = null
-    }
+    ) : BatchApkSource
 
     /** Original APK kept by the manager after a previous patch, ready to use as is. */
     data class SavedOriginal(

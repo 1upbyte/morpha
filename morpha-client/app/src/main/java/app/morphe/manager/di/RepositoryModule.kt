@@ -18,7 +18,6 @@ import app.morphe.manager.domain.worker.WorkerRepository
 import app.morphe.manager.network.api.AccessTokens
 import app.morphe.manager.network.api.ReleaseAPI
 import app.morphe.manager.network.service.ConnectionWatcher
-import app.morphe.manager.remote.ApkUrlResolver
 import app.morphe.manager.remote.MorphaServerClient
 import app.morphe.manager.remote.RemoteAutoUpdateCoordinator
 import app.morphe.manager.remote.RemoteBuildRepository
@@ -58,7 +57,6 @@ val repositoryModule = module {
         bind<app.morphe.manager.remote.RemoteEndpointProvider>()
     }
     singleOf(::MorphaServerClient)
-    singleOf(::ApkUrlResolver)
     singleOf(::RemoteBuildRequestBuilder)
     singleOf(::RemoteSigningChecker)
     singleOf(::RemoteBuildRepository)

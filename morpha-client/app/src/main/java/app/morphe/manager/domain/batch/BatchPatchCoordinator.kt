@@ -250,8 +250,8 @@ class BatchPatchCoordinator(
     fun attachApk(itemId: String, file: File) =
         reresolveItem(itemId) { item -> resolver.reattach(item, file) }
 
-    fun useRemoteUrl(itemId: String, version: String, url: String, sha256: String?) =
-        reresolveItem(itemId) { item -> resolver.useRemoteUrl(item, version, url, sha256) }
+    fun useRemoteVersion(itemId: String, version: String, versionCode: Long? = null) =
+        reresolveItem(itemId) { item -> resolver.useRemoteVersion(item, version, versionCode) }
 
     /**
      * Re-resolves one item against an APK fetched for it without the user picking the file. An app
@@ -718,7 +718,7 @@ class BatchPatchCoordinator(
      */
     private fun materialize(item: BatchPatchItem): SelectedApp? {
         val source = item.source as? BatchApkSource.Remote ?: return null
-        return SelectedApp.Remote(item.packageName, source.version, source.url, source.sha256)
+        return SelectedApp.Remote(item.packageName, source.version, source.versionCode)
     }
 
     /** Whether the source needs merging, known before it is copied into the workspace. */

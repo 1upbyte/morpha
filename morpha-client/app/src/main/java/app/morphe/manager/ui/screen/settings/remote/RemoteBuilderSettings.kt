@@ -11,9 +11,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.morphe.manager.R
 import app.morphe.manager.ui.screen.shared.*
 import app.morphe.manager.ui.viewmodel.ConnectionTestState
@@ -29,12 +27,8 @@ fun RemoteBuilderSettings(
 ) {
     val autoBuildEnabled by viewModel.prefs.remoteAutoBuildEnabled.getAsState()
     val stripUnusedLibs by viewModel.prefs.stripUnusedNativeLibs.getAsState()
-    val catalogUrls by viewModel.prefs.remoteApkCatalogUrls.getAsState()
-    val savedUrls by viewModel.savedApkUrls.collectAsStateWithLifecycle()
 
     var showToken by remember { mutableStateOf(false) }
-    var newCatalogInput by remember { mutableStateOf("") }
-    var catalogInputError by remember { mutableStateOf<String?>(null) }
 
     SettingsColumn {
         SettingsSection(
@@ -177,155 +171,6 @@ fun RemoteBuilderSettings(
                         stringResource(R.string.remote_builder_optimize_arch_off)
                     }
                 )
-            }
-        }
-
-        SettingsSection(
-            title = stringResource(R.string.remote_builder_catalogs_section),
-            icon = MaterialSymbols.Rounded.Link
-        ) {
-            SettingsGroup {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(Defaults.SpaceLarge),
-                    verticalArrangement = Arrangement.spacedBy(Defaults.SpaceSmall)
-                ) {
-                    Text(
-                        text = stringResource(R.string.remote_builder_catalogs_description),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        OutlinedTextField(
-                            value = newCatalogInput,
-                            onValueChange = {
-                                newCatalogInput = it
-                                catalogInputError = null
-                            },
-                            label = { Text(stringResource(R.string.remote_builder_catalog_url_label)) },
-                            placeholder = { Text("https://example.com/apks.json") },
-                            singleLine = true,
-                            isError = catalogInputError != null,
-                            modifier = Modifier.weight(1f)
-                        )
-                        FilledTonalButton(
-                            onClick = {
-                                val err = viewModel.addCatalogUrl(newCatalogInput)
-                                if (err == null) {
-                                    newCatalogInput = ""
-                                    catalogInputError = null
-                                } else {
-                                    catalogInputError = err
-                                }
-                            }
-                        ) {
-                            Text(stringResource(R.string.add))
-                        }
-                    }
-
-                    catalogInputError?.let { err ->
-                        Text(
-                            text = err,
-                            color = MaterialTheme.colorScheme.error,
-                            style = MaterialTheme.typography.bodySmall
-                        )
-                    }
-
-                    if (catalogUrls.isNotEmpty()) {
-                        catalogUrls.sorted().forEach { url ->
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                Text(
-                                    text = url,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.weight(1f)
-                                )
-                                IconButton(onClick = { viewModel.removeCatalogUrl(url) }) {
-                                    Icon(
-                                        imageVector = MaterialSymbols.Rounded.Delete,
-                                        contentDescription = stringResource(R.string.delete)
-                                    )
-                                }
-                            }
-                        }
-
-                        OutlinedButton(
-                            onClick = viewModel::refreshCatalogs,
-                            enabled = !viewModel.refreshingCatalogs
-                        ) {
-                            Text(
-                                if (viewModel.refreshingCatalogs) {
-                                    stringResource(R.string.loading)
-                                } else {
-                                    stringResource(R.string.remote_builder_refresh_catalogs)
-                                }
-                            )
-                        }
-                    }
-
-                    viewModel.catalogStatusMessage?.let { status ->
-                        Text(
-                            text = status,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                }
-            }
-        }
-
-        if (savedUrls.isNotEmpty()) {
-            SettingsSection(
-                title = stringResource(R.string.remote_builder_saved_urls_section),
-                icon = MaterialSymbols.Rounded.Bookmark
-            ) {
-                SettingsGroup {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(Defaults.SpaceLarge),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        savedUrls.forEach { entry ->
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = "${entry.packageName} (${entry.version})",
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        fontWeight = FontWeight.Medium
-                                    )
-                                    Text(
-                                        text = entry.url,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                }
-                                IconButton(onClick = { viewModel.deleteSavedApkUrl(entry) }) {
-                                    Icon(
-                                        imageVector = MaterialSymbols.Rounded.Delete,
-                                        contentDescription = stringResource(R.string.delete)
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
             }
         }
     }
