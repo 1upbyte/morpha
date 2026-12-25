@@ -120,6 +120,10 @@ func (a *Service) listHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	jobs, err := a.s.list(r.Context(), before, limit)
+	if errors.Is(err, sql.ErrNoRows) {
+		apiError(w, 400, "unknown before cursor")
+		return
+	}
 	if err != nil {
 		apiError(w, 500, "cannot read builds")
 		return

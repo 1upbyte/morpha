@@ -178,7 +178,19 @@ func (s *Store) get(ctx context.Context, id string) (Job, error) {
 	return scanJob(s.db.QueryRowContext(ctx, `SELECT `+jobCols+` FROM jobs WHERE id=?`, id))
 }
 func (s *Store) list(ctx context.Context, before string, limit int) ([]Job, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT `+jobCols+` FROM jobs WHERE (?='' OR (created_at,id)<(SELECT created_at,id FROM jobs WHERE id=?)) ORDER BY created_at DESC,id DESC LIMIT ?`, before, before, limit)
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if before == "" {
+		rows, err = s.db.QueryContext(ctx, `SELECT `+jobCols+` FROM jobs ORDER BY created_at DESC,id DESC LIMIT ?`, limit)
+	} else {
+		var beforeCreated int64
+		if err = s.db.QueryRowContext(ctx, `SELECT created_at FROM jobs WHERE id=?`, before).Scan(&beforeCreated); err != nil {
+			return nil, err
+		}
+		rows, err = s.db.QueryContext(ctx, `SELECT `+jobCols+` FROM jobs WHERE (created_at,id)<(?,?) ORDER BY created_at DESC,id DESC LIMIT ?`, beforeCreated, before, limit)
+	}
 	if err != nil {
 		return nil, err
 	}

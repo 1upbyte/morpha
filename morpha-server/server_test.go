@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/sha1"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
@@ -1742,5 +1743,10 @@ func TestGPlaySessionIsolatedPerABIAndClearsOnRefreshFailure(t *testing.T) {
 	failTOC = false
 	if err := svc.ensureGPlaySession(context.Background(), []string{"arm64-v8a"}, false); err != nil {
 		t.Fatalf("expected subsequent ensureGPlaySession to recover after failed forceRefresh: %v", err)
+	}
+
+	// Unknown/pruned pagination cursor must return 400 rather than a silent empty page.
+	if _, err := s.list(context.Background(), strings.Repeat("9", 32), 10); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("expected sql.ErrNoRows for unknown before cursor, got %v", err)
 	}
 }
