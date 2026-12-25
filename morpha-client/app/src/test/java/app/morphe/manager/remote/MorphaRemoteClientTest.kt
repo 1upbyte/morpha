@@ -287,4 +287,17 @@ class MorphaRemoteClientTest {
         }
         assertTrue(err2.message.orEmpty().contains("customHeader"))
     }
+
+    @Test
+    fun `healthCheck rejects non-morpha HTML 200 responses`() = runBlocking {
+        server.createContext("/not-morpha/healthz") { ex ->
+            val body = "<html><body>Welcome to nginx</body></html>".toByteArray()
+            ex.sendResponseHeaders(200, body.size.toLong())
+            ex.responseBody.use { it.write(body) }
+        }
+        val client = newClient()
+        val result = client.healthCheck("$baseUrl/not-morpha", validToken)
+        assertTrue(result.isFailure)
+        assertTrue(result.exceptionOrNull()?.message.orEmpty().contains("morpha-server"))
+    }
 }

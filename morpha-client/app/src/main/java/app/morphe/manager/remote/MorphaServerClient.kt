@@ -53,8 +53,15 @@ class MorphaServerClient(
                 .get()
                 .build()
             client.newCall(req).execute().use { resp ->
+                val body = resp.body.string()
                 if (!resp.isSuccessful) {
-                    throw parseApiError(resp.code, resp.body?.string())
+                    throw parseApiError(resp.code, body)
+                }
+                val ok = runCatching {
+                    json.decodeFromString<Map<String, String>>(body)["status"] == "ok"
+                }.getOrDefault(false)
+                if (!ok) {
+                    throw MorphaApiException(resp.code, "Unexpected response from server (expected morpha-server /healthz JSON).")
                 }
             }
         }
