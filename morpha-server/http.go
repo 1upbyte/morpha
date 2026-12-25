@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"mime"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -50,7 +51,7 @@ func (a *Service) handler() http.Handler {
 }
 
 func (a *Service) submitHTTP(w http.ResponseWriter, r *http.Request) {
-	if media := strings.Split(r.Header.Get("Content-Type"), ";")[0]; media != "application/json" {
+	if media, _, err := mime.ParseMediaType(r.Header.Get("Content-Type")); err != nil || media != "application/json" {
 		apiError(w, 415, "Content-Type must be application/json")
 		return
 	}

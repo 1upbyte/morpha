@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"crypto/sha1"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
@@ -1428,5 +1429,164 @@ func TestDownloadTransportPrefersIPv4AndFallsBackAcrossPublicIPs(t *testing.T) {
 	resp.Body.Close()
 	if len(tried) != 1 || !strings.HasPrefix(tried[0], "93.184.216.34:") {
 		t.Fatalf("expected IPv4 to be tried first, got tried=%v", tried)
+	}
+}
+
+func makeTestAXML(t *testing.T, pkg string, utf8 bool) []byte {
+	t.Helper()
+	strs := []string{"manifest", "package", pkg}
+	var poolData bytes.Buffer
+	offsets := make([]uint32, len(strs))
+	for i, s := range strs {
+		offsets[i] = uint32(poolData.Len())
+		if utf8 {
+			poolData.WriteByte(byte(len(s)))
+			poolData.WriteByte(byte(len(s)))
+			poolData.WriteString(s)
+			poolData.WriteByte(0)
+		} else {
+			binary.Write(&poolData, binary.LittleEndian, uint16(len(s)))
+			for _, r := range s {
+				binary.Write(&poolData, binary.LittleEndian, uint16(r))
+			}
+			binary.Write(&poolData, binary.LittleEndian, uint16(0))
+		}
+	}
+	for poolData.Len()%4 != 0 {
+		poolData.WriteByte(0)
+	}
+	poolHeaderSize := 28
+	stringsStart := poolHeaderSize + len(strs)*4
+	poolChunkSize := stringsStart + poolData.Len()
+	var poolChunk bytes.Buffer
+	binary.Write(&poolChunk, binary.LittleEndian, uint16(resStringPoolType))
+	binary.Write(&poolChunk, binary.LittleEndian, uint16(poolHeaderSize))
+	binary.Write(&poolChunk, binary.LittleEndian, uint32(poolChunkSize))
+	binary.Write(&poolChunk, binary.LittleEndian, uint32(len(strs)))
+	binary.Write(&poolChunk, binary.LittleEndian, uint32(0)) // styleCount
+	var flags uint32
+	if utf8 {
+		flags = resStringPoolUTF8Flag
+	}
+	binary.Write(&poolChunk, binary.LittleEndian, flags)
+	binary.Write(&poolChunk, binary.LittleEndian, uint32(stringsStart))
+	binary.Write(&poolChunk, binary.LittleEndian, uint32(0)) // stylesStart
+	for _, off := range offsets {
+		binary.Write(&poolChunk, binary.LittleEndian, off)
+	}
+	poolChunk.Write(poolData.Bytes())
+
+	// Start element chunk: header(16) + attrExt(20) + 1 attr(20) = 56 bytes.
+	var elemChunk bytes.Buffer
+	binary.Write(&elemChunk, binary.LittleEndian, uint16(resXMLStartElementType))
+	binary.Write(&elemChunk, binary.LittleEndian, uint16(16))
+	binary.Write(&elemChunk, binary.LittleEndian, uint32(56))
+	binary.Write(&elemChunk, binary.LittleEndian, uint32(1))          // lineNumber
+	binary.Write(&elemChunk, binary.LittleEndian, int32(-1))          // comment
+	binary.Write(&elemChunk, binary.LittleEndian, int32(-1))          // ns
+	binary.Write(&elemChunk, binary.LittleEndian, int32(0))           // name="manifest"
+	binary.Write(&elemChunk, binary.LittleEndian, uint16(20))         // attrStart
+	binary.Write(&elemChunk, binary.LittleEndian, uint16(20))         // attrSize
+	binary.Write(&elemChunk, binary.LittleEndian, uint16(1))          // attrCount
+	binary.Write(&elemChunk, binary.LittleEndian, uint16(0))          // idIndex
+	binary.Write(&elemChunk, binary.LittleEndian, uint16(0))          // classIndex
+	binary.Write(&elemChunk, binary.LittleEndian, uint16(0))          // styleIndex
+	binary.Write(&elemChunk, binary.LittleEndian, int32(-1))          // attrNS
+	binary.Write(&elemChunk, binary.LittleEndian, int32(1))           // attrName="package"
+	binary.Write(&elemChunk, binary.LittleEndian, int32(2))           // rawValue=pkg
+	binary.Write(&elemChunk, binary.LittleEndian, uint16(8))          // typedValue.size
+	elemChunk.WriteByte(0)                                            // res0
+	elemChunk.WriteByte(resTypedValueTypeString)                      // dataType
+	binary.Write(&elemChunk, binary.LittleEndian, int32(2))           // data=pkg
+
+	total := 8 + poolChunk.Len() + elemChunk.Len()
+	var doc bytes.Buffer
+	binary.Write(&doc, binary.LittleEndian, uint16(resXMLType))
+	binary.Write(&doc, binary.LittleEndian, uint16(8))
+	binary.Write(&doc, binary.LittleEndian, uint32(total))
+	doc.Write(poolChunk.Bytes())
+	doc.Write(elemChunk.Bytes())
+	return doc.Bytes()
+}
+
+func TestReadAPKPackageNameAndCappedLogTailAndAPKPureWideRetry(t *testing.T) {
+	// 1. Binary AndroidManifest.xml package name extraction (UTF-8 and UTF-16LE).
+	for _, utf8 := range []bool{true, false} {
+		apkBytes := makeZipBytes(t, map[string][]byte{
+			"AndroidManifest.xml": makeTestAXML(t, "app.morphe.android.youtube", utf8),
+		})
+		apkPath := filepath.Join(t.TempDir(), fmt.Sprintf("yt-%v.apk", utf8))
+		if err := os.WriteFile(apkPath, apkBytes, 0600); err != nil {
+			t.Fatal(err)
+		}
+		got, err := readAPKPackageName(apkPath)
+		if err != nil || got != "app.morphe.android.youtube" {
+			t.Fatalf("utf8=%v: expected app.morphe.android.youtube, got %q (err=%v)", utf8, got, err)
+		}
+	}
+
+	// 2. cappedLog preserves both head and tail error after Flush().
+	var buf bytes.Buffer
+	cl := newCappedLog(&buf, 200)
+	cl.Write([]byte("HEAD-START\n"))
+	cl.Write([]byte(strings.Repeat("x", 1000)))
+	cl.Write([]byte("\nFINAL-ERROR-TAIL\n"))
+	cl.Flush()
+	out := buf.String()
+	if !strings.Contains(out, "HEAD-START") || !strings.Contains(out, "FINAL-ERROR-TAIL") || !strings.Contains(out, "bytes omitted") {
+		t.Fatalf("expected head, omission marker, and tail in cappedLog output; got:\n%s", out)
+	}
+
+	// 3. APKPure retries 503 once and retries wide x-abis when narrow candidates all fail ABI matching.
+	arm32 := makeZipBytes(t, map[string][]byte{"lib/armeabi-v7a/liba.so": []byte("32")})
+	arm64 := makeZipBytes(t, map[string][]byte{"lib/arm64-v8a/liba.so": []byte("64")})
+	pbNarrow := makeAPKPureResponse([]apkpureCandidate{
+		{PackageName: "com.reddit.frontpage", VersionCode: 2640090, VersionName: "2026.40.0", AssetType: "XAPK", AssetURL: "https://apkpure.example/r32.xapk", AssetSHA1: fmt.Sprintf("%x", sha1.Sum(arm32))},
+	})
+	pbWide := makeAPKPureResponse([]apkpureCandidate{
+		{PackageName: "com.reddit.frontpage", VersionCode: 2640090, VersionName: "2026.40.0", AssetType: "XAPK", AssetURL: "https://apkpure.example/r32.xapk", AssetSHA1: fmt.Sprintf("%x", sha1.Sum(arm32))},
+		{PackageName: "com.reddit.frontpage", VersionCode: 2640091, VersionName: "2026.40.0", AssetType: "XAPK", AssetURL: "https://apkpure.example/r64.xapk", AssetSHA1: fmt.Sprintf("%x", sha1.Sum(arm64))},
+	})
+	var versionCalls atomic.Int32
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		resp := func(code int, b []byte) *http.Response {
+			return &http.Response{StatusCode: code, Header: make(http.Header), Body: io.NopCloser(bytes.NewReader(b)), Request: r}
+		}
+		switch r.URL.Path {
+		case "/versions":
+			n := versionCalls.Add(1)
+			if n == 1 {
+				return resp(503, []byte("busy")), nil
+			}
+			if r.Header.Get("x-abis") == "arm64-v8a,x86_64" {
+				return resp(200, pbNarrow), nil
+			}
+			return resp(200, pbWide), nil
+		case "/r32.xapk":
+			return resp(200, arm32), nil
+		case "/r64.xapk":
+			return resp(200, arm64), nil
+		}
+		return resp(404, nil), nil
+	})}
+	goodCert := strings.Repeat("e", 64)
+	c := defaults()
+	c.DataDir = t.TempDir()
+	c.APKPureURL = "https://apkpure.example/versions"
+	s := testStore(t)
+	svc, err := newService(c, s, &fakeEngine{inputCert: goodCert}, client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := BuildRequest{
+		PackageName:        "com.reddit.frontpage",
+		Version:            "2026.40.0",
+		Architectures:      []string{"arm64-v8a", "x86_64"},
+		ExpectedSignatures: []string{goodCert},
+	}
+	var logBuf bytes.Buffer
+	_, digest, ver, err := svc.resolveAndCacheAPK(context.Background(), req, &logBuf)
+	if err != nil || ver != "2026.40.0" || digest != hashBytes(arm64) {
+		t.Fatalf("expected 503 retry + wide ABI fallback to resolve arm64 2026.40.0; got ver=%q err=%v\nlog:\n%s", ver, err, logBuf.String())
 	}
 }

@@ -51,33 +51,52 @@ func (a *Service) fetchAPKPurePayload(ctx context.Context, packageName string, a
 	q.Set("package_name", packageName)
 	u.RawQuery = q.Encode()
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
-	if err != nil {
-		return nil, errors.New("invalid APKPure request")
-	}
-	abiHeader := "arm64-v8a,armeabi-v7a,armeabi,x86,x86_64"
-	if len(abis) > 0 {
-		abiHeader = strings.Join(abis, ",")
-	}
-	req.Header.Set("x-cv", "3172501")
-	req.Header.Set("x-sv", "99")
-	req.Header.Set("x-abis", abiHeader)
-	req.Header.Set("x-gp", "1")
-	req.Header.Set("User-Agent", "morpha-server/1")
+	var lastErr error
+	for attempt := 0; attempt < 2; attempt++ {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(time.Second):
+			}
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+		if err != nil {
+			return nil, errors.New("invalid APKPure request")
+		}
+		abiHeader := "arm64-v8a,armeabi-v7a,armeabi,x86,x86_64"
+		if len(abis) > 0 {
+			abiHeader = strings.Join(abis, ",")
+		}
+		req.Header.Set("x-cv", "3172501")
+		req.Header.Set("x-sv", "99")
+		req.Header.Set("x-abis", abiHeader)
+		req.Header.Set("x-gp", "1")
+		req.Header.Set("User-Agent", "morpha-server/1")
 
-	resp, err := a.client.Do(req)
-	if err != nil {
-		return nil, errors.New("APKPure lookup failed; check server connectivity/proxy")
+		resp, err := a.client.Do(req)
+		if err != nil {
+			lastErr = errors.New("APKPure lookup failed; check server connectivity/proxy")
+			continue
+		}
+		if resp.StatusCode == http.StatusTooManyRequests || (resp.StatusCode >= 500 && resp.StatusCode <= 504) {
+			resp.Body.Close()
+			lastErr = fmt.Errorf("APKPure lookup returned HTTP %d", resp.StatusCode)
+			continue
+		}
+		if resp.StatusCode != http.StatusOK {
+			resp.Body.Close()
+			return nil, fmt.Errorf("APKPure lookup returned HTTP %d", resp.StatusCode)
+		}
+		body, err := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
+		resp.Body.Close()
+		if err != nil {
+			lastErr = errors.New("failed reading APKPure response")
+			continue
+		}
+		return body, nil
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("APKPure lookup returned HTTP %d", resp.StatusCode)
-	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
-	if err != nil {
-		return nil, errors.New("failed reading APKPure response")
-	}
-	return body, nil
+	return nil, lastErr
 }
 
 // fetchAPKPureCandidates queries APKPure's mobile app_version protobuf endpoint
@@ -622,62 +641,90 @@ func (a *Service) resolveSingleVersionAPK(
 	// Deduplicate by SHA-1 only — never by versionCode, because APKPure serves both
 	// arm64-v8a and armeabi-v7a XAPKs sharing the exact same versionCode.
 	triedSHA1 := map[string]bool{}
-	for _, cand := range candidates {
-		if cand.AssetSHA1 != "" && triedSHA1[cand.AssetSHA1] {
-			continue
-		}
-		if attempts >= maxAttempts {
-			break
-		}
-		attempts++
-		if cand.AssetSHA1 != "" {
-			triedSHA1[cand.AssetSHA1] = true
-		}
-		fmt.Fprintf(log, "Trying APKPure candidate versionCode=%d (%s)...\n", cand.VersionCode, cand.AssetType)
-		tmpPath, sha256Hex, dlErr := a.downloadCandidate(ctx, cand, r.APK.SHA256)
-		if dlErr != nil {
-			lastErr = dlErr
-			fmt.Fprintf(log, "Candidate versionCode=%d download failed: %v\n", cand.VersionCode, dlErr)
-			continue
-		}
+	tryCandidates := func(list []apkpureCandidate) (string, string, bool, error) {
+		for _, cand := range list {
+			if cand.AssetSHA1 != "" && triedSHA1[cand.AssetSHA1] {
+				continue
+			}
+			if attempts >= maxAttempts {
+				break
+			}
+			attempts++
+			if cand.AssetSHA1 != "" {
+				triedSHA1[cand.AssetSHA1] = true
+			}
+			fmt.Fprintf(log, "Trying APKPure candidate versionCode=%d (%s)...\n", cand.VersionCode, cand.AssetType)
+			tmpPath, sha256Hex, dlErr := a.downloadCandidate(ctx, cand, r.APK.SHA256)
+			if dlErr != nil {
+				lastErr = dlErr
+				fmt.Fprintf(log, "Candidate versionCode=%d download failed: %v\n", cand.VersionCode, dlErr)
+				continue
+			}
 
-		foundABIs, abiErr := archiveABIs(tmpPath)
-		if abiErr != nil {
-			os.Remove(tmpPath)
-			lastErr = fmt.Errorf("invalid APK archive from APKPure: %w", abiErr)
-			continue
-		}
-		if !archiveMatchesABIs(foundABIs, r.Architectures) {
-			os.Remove(tmpPath)
-			fmt.Fprintf(log, "Skipping versionCode=%d: ABI mismatch (wanted %v, found %v)\n", cand.VersionCode, r.Architectures, abiKeys(foundABIs))
-			lastErr = fmt.Errorf("no APKPure release for %s %s matches requested architecture %v", r.PackageName, r.Version, r.Architectures)
-			continue
-		}
+			foundABIs, abiErr := archiveABIs(tmpPath)
+			if abiErr != nil {
+				os.Remove(tmpPath)
+				lastErr = fmt.Errorf("invalid APK archive from APKPure: %w", abiErr)
+				continue
+			}
+			if !archiveMatchesABIs(foundABIs, r.Architectures) {
+				os.Remove(tmpPath)
+				fmt.Fprintf(log, "Skipping versionCode=%d: ABI mismatch (wanted %v, found %v)\n", cand.VersionCode, r.Architectures, abiKeys(foundABIs))
+				lastErr = fmt.Errorf("no APKPure release for %s %s matches requested architecture %v", r.PackageName, r.Version, r.Architectures)
+				continue
+			}
 
-		certs, sigErr := a.verifyTrustedInputAPK(ctx, r.PackageName, tmpPath, expectedSigs, log)
-		if sigErr != nil {
-			os.Remove(tmpPath)
-			return "", "", sigErr
-		}
+			certs, sigErr := a.verifyTrustedInputAPK(ctx, r.PackageName, tmpPath, expectedSigs, log)
+			if sigErr != nil {
+				os.Remove(tmpPath)
+				return "", "", false, sigErr
+			}
 
-		if err = os.Rename(tmpPath, path); err != nil {
-			os.Remove(tmpPath)
-			return "", "", err
+			if err = os.Rename(tmpPath, path); err != nil {
+				os.Remove(tmpPath)
+				return "", "", false, err
+			}
+			certsJSON := ""
+			if len(certs) > 0 {
+				if b, mErr := json.Marshal(certs); mErr == nil {
+					certsJSON = string(b)
+				}
+			}
+			now := time.Now().Unix()
+			_, err = a.s.db.ExecContext(ctx, `INSERT INTO cache(key,family,version,digest,certs,created_at,last_used_at) VALUES(?,?,?,?,?,?,?) ON CONFLICT(key) DO UPDATE SET digest=excluded.digest,certs=excluded.certs,last_used_at=excluded.last_used_at`, key, family, r.Version, sha256Hex, certsJSON, time.Now().UnixNano(), now)
+			if err != nil {
+				os.Remove(path)
+				return "", "", false, err
+			}
+			fmt.Fprintf(log, "Fetched %s %s (versionCode=%d, sha256=%s)\n", r.PackageName, r.Version, cand.VersionCode, sha256Hex)
+			return path, sha256Hex, true, nil
 		}
-		certsJSON := ""
-		if len(certs) > 0 {
-			if b, mErr := json.Marshal(certs); mErr == nil {
-				certsJSON = string(b)
+		return "", "", false, nil
+	}
+
+	if p, d, ok, fatalErr := tryCandidates(candidates); fatalErr != nil {
+		return "", "", fatalErr
+	} else if ok {
+		return p, d, nil
+	}
+	// If every narrow-ABI candidate failed (e.g. APKPure only returned armeabi-v7a for
+	// x-abis=arm64-v8a,x86_64), retry with the full wide-ABI listing before giving up.
+	if len(r.Architectures) > 0 && attempts < maxAttempts {
+		if !*apkpureWideFetched {
+			if wide, wideErr := a.fetchAPKPurePayload(ctx, r.PackageName, nil); wideErr == nil {
+				*apkpureWidePayload = wide
+			}
+			*apkpureWideFetched = true
+		}
+		if len(*apkpureWidePayload) > 0 {
+			wideCands := parseAPKPureVersions(*apkpureWidePayload, r.PackageName, r.Version)
+			sortAPKPureCandidates(wideCands, r.VersionCode)
+			if p, d, ok, fatalErr := tryCandidates(wideCands); fatalErr != nil {
+				return "", "", fatalErr
+			} else if ok {
+				return p, d, nil
 			}
 		}
-		now := time.Now().Unix()
-		_, err = a.s.db.ExecContext(ctx, `INSERT INTO cache(key,family,version,digest,certs,created_at,last_used_at) VALUES(?,?,?,?,?,?,?) ON CONFLICT(key) DO UPDATE SET digest=excluded.digest,certs=excluded.certs,last_used_at=excluded.last_used_at`, key, family, r.Version, sha256Hex, certsJSON, time.Now().UnixNano(), now)
-		if err != nil {
-			os.Remove(path)
-			return "", "", err
-		}
-		fmt.Fprintf(log, "Fetched %s %s (versionCode=%d, sha256=%s)\n", r.PackageName, r.Version, cand.VersionCode, sha256Hex)
-		return path, sha256Hex, nil
 	}
 	if lastErr != nil {
 		return "", "", lastErr

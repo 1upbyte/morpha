@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -322,6 +323,17 @@ func (e *javaEngine) Patch(ctx context.Context, work string, r BuildRequest, out
 		}
 		watch := &optionLog{out: out}
 		if err := e.jailed(ctx, work, args, watch); err != nil {
+			if data, readErr := readRegular(filepath.Join(work, "report.json"), 8<<20); readErr == nil {
+				var rep EngineReport
+				if json.Unmarshal(data, &rep) == nil {
+					if reason := strings.TrimSpace(rep.FailureReason); reason != "" {
+						return EngineReport{}, fmt.Errorf("patching failed: %s", reason)
+					}
+					if len(rep.FailedPatches) > 0 {
+						return EngineReport{}, fmt.Errorf("patching failed (%d patch(es) failed); see build log", len(rep.FailedPatches))
+					}
+				}
+			}
 			return EngineReport{}, errors.New("patching failed; see build log")
 		}
 		if watch.invalid {
@@ -564,8 +576,14 @@ func (e *javaEngine) signAndVerify(ctx context.Context, input, output, minSDK st
 	args = append(jvmArgs, args...)
 	env := append(minimalEnv(), "MORPHA_STORE_PASS="+c.KeystorePassword, "MORPHA_KEY_PASS="+c.KeyPassword)
 	// The signer gets the key, but none of its raw diagnostics (which may contain
-	// key paths or provider details) enter the shared build log.
-	if err := runProcess(ctx, c.Java, args, env, io.Discard); err != nil {
+	// key paths or provider details) enter the shared build log. Capture a bounded
+	// copy for server-side operator logs so keystore failures remain debuggable.
+	var signDiag limitedBuffer
+	signDiag.max = 4096
+	if err := runProcess(ctx, c.Java, args, env, &signDiag); err != nil {
+		if msg := strings.TrimSpace(signDiag.String()); msg != "" {
+			slog.Warn("apksigner sign failed", "output", msg)
+		}
 		return errors.New("APK signing failed; check server keystore settings")
 	}
 	// The startup probe is a ZIP, not an installable Android app. Signing it
@@ -586,34 +604,113 @@ func (e *javaEngine) signAndVerify(ctx context.Context, input, output, minSDK st
 	return nil
 }
 
-// subprocess stdout and stderr may write concurrently.
+type limitedBuffer struct {
+	buf bytes.Buffer
+	max int
+}
+
+func (b *limitedBuffer) Write(p []byte) (int, error) {
+	n := len(p)
+	if remain := b.max - b.buf.Len(); remain > 0 {
+		if len(p) > remain {
+			p = p[:remain]
+		}
+		_, _ = b.buf.Write(p)
+	}
+	return n, nil
+}
+
+func (b *limitedBuffer) String() string { return b.buf.String() }
+
+// subprocess stdout and stderr may write concurrently. Keeps the head streamed
+// live and retains a bounded tail in memory if the log exceeds its budget so
+// final errors/stack traces are preserved once Flush() runs.
 type cappedLog struct {
 	mu        sync.Mutex
 	out       io.Writer
 	remaining int64
+	tailMax   int
+	tail      []byte
+	dropped   int64
 	truncated bool
+	flushed   bool
+}
+
+func newCappedLog(out io.Writer, maxBytes int64) *cappedLog {
+	if maxBytes <= 0 {
+		return &cappedLog{out: out}
+	}
+	tailMax := int(min(maxBytes/4, 64<<10))
+	headMax := maxBytes - int64(tailMax)
+	if headMax < 0 {
+		headMax = maxBytes
+		tailMax = 0
+	}
+	return &cappedLog{out: out, remaining: headMax, tailMax: tailMax}
 }
 
 func (w *cappedLog) Write(p []byte) (int, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	n := len(p)
-	if int64(len(p)) > w.remaining {
-		p = p[:w.remaining]
+	if int64(len(p)) <= w.remaining {
+		if len(p) > 0 {
+			if _, err := w.out.Write(p); err != nil {
+				return 0, err
+			}
+			w.remaining -= int64(len(p))
+		}
+		return n, nil
 	}
-	if len(p) > 0 {
-		if _, err := w.out.Write(p); err != nil {
+	if w.remaining > 0 {
+		head := p[:w.remaining]
+		if _, err := w.out.Write(head); err != nil {
 			return 0, err
 		}
-		w.remaining -= int64(len(p))
+		p = p[w.remaining:]
+		w.remaining = 0
 	}
-	if w.remaining == 0 && !w.truncated {
+	if !w.truncated {
 		w.truncated = true
-		if _, err := io.WriteString(w.out, "\n[build log truncated]\n"); err != nil {
-			return 0, err
+		if w.tailMax == 0 {
+			if _, err := io.WriteString(w.out, "\n[build log truncated]\n"); err != nil {
+				return 0, err
+			}
+		}
+	}
+	if w.tailMax > 0 && len(p) > 0 {
+		w.dropped += int64(len(p))
+		if len(p) >= w.tailMax {
+			w.tail = append(w.tail[:0], p[len(p)-w.tailMax:]...)
+		} else {
+			w.tail = append(w.tail, p...)
+			if len(w.tail) > w.tailMax {
+				excess := len(w.tail) - w.tailMax
+				copy(w.tail, w.tail[excess:])
+				w.tail = w.tail[:w.tailMax]
+			}
 		}
 	}
 	return n, nil
+}
+
+func (w *cappedLog) Flush() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.flushed || !w.truncated || w.tailMax == 0 {
+		return
+	}
+	w.flushed = true
+	omitted := w.dropped - int64(len(w.tail))
+	if omitted > 0 {
+		_, _ = fmt.Fprintf(w.out, "\n[build log truncated: %d bytes omitted]\n", omitted)
+	} else {
+		_, _ = io.WriteString(w.out, "\n[build log truncated]\n")
+	}
+	if len(w.tail) > 0 {
+		_, _ = w.out.Write(w.tail)
+		w.tail = nil
+	}
 }
 
 func sortedApplied(report EngineReport) []string {

@@ -175,6 +175,7 @@ func (a *Service) startup() error {
 				if err = a.s.finish(j.ID, "expired", "stored APK is missing", nil); err != nil {
 					return err
 				}
+				_ = os.RemoveAll(filepath.Join(a.c.DataDir, "jobs", j.ID))
 			}
 		} else {
 			if err = os.Remove(filepath.Join(a.c.DataDir, "jobs", j.ID, "result.apk")); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -211,6 +212,7 @@ func (a *Service) startup() error {
 		if err = a.s.finish(id, "expired", "stored APK is missing", nil); err != nil {
 			return err
 		}
+		_ = os.RemoveAll(filepath.Join(a.c.DataDir, "jobs", id))
 	}
 	entries, err = os.ReadDir(filepath.Join(a.c.DataDir, "cache"))
 	if err != nil {
@@ -300,7 +302,11 @@ func (a *Service) build(ctx context.Context, j Job) {
 			return err
 		}
 		defer logFile.Close()
-		log := &cappedLog{out: logFile, remaining: a.c.MaxLogBytes}
+		log := newCappedLog(logFile, a.c.MaxLogBytes)
+		defer func() {
+			log.Flush()
+			_ = logFile.Sync()
+		}()
 		fmt.Fprintf(log, "Build %s, attempt %d\n", j.ID, j.Attempts)
 		// Bound downloads + cert verification so a stalled upstream CDN cannot permanently leak a worker slot.
 		dlTimeout := time.Duration(a.c.BuildTimeoutSecs) * time.Second
@@ -402,7 +408,8 @@ func (a *Service) build(ctx context.Context, j Job) {
 		if err != nil {
 			return err
 		}
-		if err = os.Rename(signed, filepath.Join(jobDir, "result.apk")); err != nil {
+		resultPath := filepath.Join(jobDir, "result.apk")
+		if err = os.Rename(signed, resultPath); err != nil {
 			return err
 		}
 		directory, err := os.Open(jobDir)
@@ -414,7 +421,11 @@ func (a *Service) build(ctx context.Context, j Job) {
 		if err != nil {
 			return err
 		}
-		result = &BuildResult{PackageName: report.PackageName, Version: report.PackageVersion, SHA256: digest, Size: size, SigningCertificateSHA256: a.engine.Certificate(), Engine: a.engine.Identity(), AppliedPatches: sortedApplied(report), Inputs: inputs}
+		outputPackageName := report.PackageName
+		if manifestPkg, pkgErr := readAPKPackageName(resultPath); pkgErr == nil && manifestPkg != "" {
+			outputPackageName = manifestPkg
+		}
+		result = &BuildResult{PackageName: outputPackageName, Version: report.PackageVersion, SHA256: digest, Size: size, SigningCertificateSHA256: a.engine.Certificate(), Engine: a.engine.Identity(), AppliedPatches: sortedApplied(report), Inputs: inputs}
 		return nil
 	}()
 	if ctx.Err() != nil {
