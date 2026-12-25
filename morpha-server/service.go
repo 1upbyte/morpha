@@ -131,6 +131,17 @@ func (a *Service) cached(ctx context.Context, in Input, family, version string) 
 	return path, digest, nil
 }
 
+func (a *Service) evictCached(in Input, family, version string) {
+	key := hashJSON(struct {
+		Input           Input
+		Family, Version string
+	}{in, family, version})
+	unlock := a.lockCache(key)
+	defer unlock()
+	_ = os.Remove(filepath.Join(a.c.DataDir, "cache", key))
+	_, _ = a.s.db.Exec(`DELETE FROM cache WHERE key=?`, key)
+}
+
 func (a *Service) startup() error {
 	// The process lock is held before removing only our abandoned scratch files.
 	for _, name := range []string{"work", "tmp"} {
@@ -166,6 +177,12 @@ func (a *Service) startup() error {
 		}
 		if err != nil {
 			return err
+		}
+		// Clean up any leftover intermediate signing files from an interrupted run.
+		for _, tempName := range []string{"unsigned.apk", "signed.tmp.apk"} {
+			if err = os.Remove(filepath.Join(a.c.DataDir, "jobs", j.ID, tempName)); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
 		}
 		if j.Status == "succeeded" {
 			f, err := regularFile(filepath.Join(a.c.DataDir, "jobs", j.ID, "result.apk"))

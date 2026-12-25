@@ -341,7 +341,8 @@ func walkProtoBytes(buf []byte, wantField uint64, fn func([]byte)) {
 
 // archiveABIs inspects a monolithic APK or split APK archive (.xapk/.apkm) and returns
 // the set of native ABIs present under lib/<abi>/. An empty map means pure-DEX (ABI-independent).
-func archiveABIs(path string) (map[string]bool, error) {
+// tmpDir specifies where deflated nested APKs are unpacked temporarily (defaults to OS temp if empty).
+func archiveABIs(path, tmpDir string) (map[string]bool, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
@@ -359,6 +360,13 @@ func archiveABIs(path string) (map[string]bool, error) {
 	collectABIsFromEntries(r.File, abis)
 	if len(abis) > 0 {
 		return abis, nil
+	}
+	// A monolithic APK has AndroidManifest.xml at the archive root; do not treat
+	// bundled companion APKs under assets/ or res/raw/ as split APK archives.
+	for _, entry := range r.File {
+		if entry.Name == "AndroidManifest.xml" {
+			return abis, nil
+		}
 	}
 	// If this is a split archive (.xapk/.apkm), inspect nested *.apk entries for lib/<abi>/.
 	for _, entry := range r.File {
@@ -384,8 +392,9 @@ func archiveABIs(path string) (map[string]bool, error) {
 			}
 			continue
 		}
-		// Deflated nested APK: stream to a bounded temp file instead of buffering in heap RAM.
-		tmp, err := os.CreateTemp("", "morpha-abi-*")
+		// Deflated nested APK: stream to a bounded temp file under tmpDir (DataDir/tmp)
+		// instead of heap RAM or the container's small /tmp tmpfs.
+		tmp, err := os.CreateTemp(tmpDir, "morpha-abi-*")
 		if err != nil {
 			return nil, err
 		}
@@ -489,6 +498,7 @@ func (a *Service) resolveAndCacheAPK(ctx context.Context, r BuildRequest, log io
 		}
 		if len(expectedSigs) > 0 {
 			if _, err = a.verifyTrustedInputAPK(ctx, r.PackageName, path, expectedSigs, log); err != nil {
+				a.evictCached(r.APK, "apk:"+r.PackageName, r.Version)
 				return "", "", "", err
 			}
 		}
@@ -661,7 +671,7 @@ func (a *Service) resolveSingleVersionAPK(
 				continue
 			}
 
-			foundABIs, abiErr := archiveABIs(tmpPath)
+			foundABIs, abiErr := archiveABIs(tmpPath, filepath.Join(a.c.DataDir, "tmp"))
 			if abiErr != nil {
 				os.Remove(tmpPath)
 				lastErr = fmt.Errorf("invalid APK archive from APKPure: %w", abiErr)

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -222,46 +223,90 @@ func (s *Store) fetched(id string) error {
 }
 
 // checkOrPinSignature enforces TOFU for a package's upstream signing certificate(s).
+// Multiple verified certificates from a V3.1-rotated signing chain are stored comma-separated
+// so both legacy splits/fallback versions and future rotated releases remain trusted.
 // Returns (true, pinnedCert, nil) if newly pinned, (false, matchedCert, nil) if matched existing pin, or an error on mismatch.
 func (s *Store) checkOrPinSignature(ctx context.Context, pkg string, certs []string) (bool, string, error) {
-	if len(certs) == 0 {
+	normalized := make([]string, 0, len(certs))
+	seen := make(map[string]bool, len(certs))
+	for _, c := range certs {
+		c = strings.TrimSpace(strings.ToLower(c))
+		if c != "" && !seen[c] {
+			seen[c] = true
+			normalized = append(normalized, c)
+		}
+	}
+	if len(normalized) == 0 {
 		return false, "", errors.New("no signing certificates provided")
 	}
-	matchesExisting := func(existing string) bool {
-		for _, c := range certs {
-			if c == existing {
-				return true
+	matchAndUnion := func(existing string) (matched string, updated string, ok bool) {
+		existingList := make([]string, 0, 2)
+		existingSet := make(map[string]bool, 2)
+		for _, part := range strings.Split(existing, ",") {
+			part = strings.TrimSpace(strings.ToLower(part))
+			if part != "" && !existingSet[part] {
+				existingSet[part] = true
+				existingList = append(existingList, part)
 			}
 		}
-		return false
+		for _, c := range normalized {
+			if existingSet[c] {
+				matched = c
+				break
+			}
+		}
+		if matched == "" {
+			return "", "", false
+		}
+		added := false
+		for _, c := range normalized {
+			if !existingSet[c] {
+				existingSet[c] = true
+				existingList = append(existingList, c)
+				added = true
+			}
+		}
+		if added {
+			updated = strings.Join(existingList, ",")
+		}
+		return matched, updated, true
 	}
 	var existing string
 	err := s.db.QueryRowContext(ctx, `SELECT cert_sha256 FROM package_signatures WHERE package_name=?`, pkg).Scan(&existing)
 	if err == nil {
-		if !matchesExisting(existing) {
-			return false, "", fmt.Errorf("stock APK signing certificate %s does not match previously pinned certificate %s for %s", certs[0], existing, pkg)
+		matched, updated, ok := matchAndUnion(existing)
+		if !ok {
+			return false, "", fmt.Errorf("stock APK signing certificate %s does not match previously pinned certificate %s for %s", normalized[0], existing, pkg)
 		}
-		return false, existing, nil
+		if updated != "" {
+			_, _ = s.db.ExecContext(ctx, `UPDATE package_signatures SET cert_sha256=? WHERE package_name=?`, updated, pkg)
+		}
+		return false, matched, nil
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
 		return false, "", err
 	}
-	res, err := s.db.ExecContext(ctx, `INSERT INTO package_signatures(package_name,cert_sha256,first_seen_at) VALUES(?,?,?) ON CONFLICT(package_name) DO NOTHING`, pkg, certs[0], time.Now().Unix())
+	pinValue := strings.Join(normalized, ",")
+	res, err := s.db.ExecContext(ctx, `INSERT INTO package_signatures(package_name,cert_sha256,first_seen_at) VALUES(?,?,?) ON CONFLICT(package_name) DO NOTHING`, pkg, pinValue, time.Now().Unix())
 	if err != nil {
 		return false, "", err
 	}
 	n, _ := res.RowsAffected()
 	if n > 0 {
-		return true, certs[0], nil
+		return true, normalized[0], nil
 	}
 	// Concurrent writer pinned it first; verify against what they pinned.
 	if err = s.db.QueryRowContext(ctx, `SELECT cert_sha256 FROM package_signatures WHERE package_name=?`, pkg).Scan(&existing); err != nil {
 		return false, "", err
 	}
-	if !matchesExisting(existing) {
-		return false, "", fmt.Errorf("stock APK signing certificate %s does not match previously pinned certificate %s for %s", certs[0], existing, pkg)
+	matched, updated, ok := matchAndUnion(existing)
+	if !ok {
+		return false, "", fmt.Errorf("stock APK signing certificate %s does not match previously pinned certificate %s for %s", normalized[0], existing, pkg)
 	}
-	return false, existing, nil
+	if updated != "" {
+		_, _ = s.db.ExecContext(ctx, `UPDATE package_signatures SET cert_sha256=? WHERE package_name=?`, updated, pkg)
+	}
+	return false, matched, nil
 }
 
 // File deletion is coordinated by Service.files, never by SQLite alone.

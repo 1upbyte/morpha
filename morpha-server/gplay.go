@@ -35,14 +35,38 @@ const (
 	gplayDFEPhenotype      = "H4sIAAAAAAAAAB3OO3KjMAAA0KRNuWXukBkBQkAJ2MhgAZb5u2GCwQZbCH_EJ77QHmgvtDtbv-Z9_H63zXXU0NVPB1odlyGy7751Q3CitlPDvFd8lxhz3tpNmz7P92CFw73zdHU2Ie0Ad2kmR8lxhiErTFLt3RPGfJQHSDy7Clw10bg8kqf2owLokN4SecJTLoSwBnzQSd652_MOf2d1vKBNVedzg4ciPoLz2mQ8efGAgYeLou-l-PXn_7Sna1MfhHuySxt-4esulEDp8Sbq54CPPKjpANW-lkU2IZ0F92LBI-ukCKSptqeq1eXU96LD9nZfhKHdtjSWwJqUm_2r6pMHOxk01saVanmNopjX3YxQafC4iC6T55aRbC8nTI98AF_kItIQAJb5EQxnKTO7TZDWnr01HVPxelb9A2OWX6poidMWl16K54kcu_jhXw-JSBQkVcD_fPsLSZu6joIBAAA"
 )
 
-type gplaySession struct {
-	mu                sync.Mutex
+type gplaySessionState struct {
 	gsfID             uint64
 	checkinToken      string
 	deviceConfigToken string
 	authToken         string
 	dfeCookie         string
 	expiresAt         time.Time
+}
+
+type gplaySession struct {
+	mu    sync.Mutex
+	byABI map[string]*gplaySessionState
+}
+
+func gplayABIKey(abis []string) string {
+	if len(abis) == 0 {
+		return "default"
+	}
+	return strings.Join(abis, ",")
+}
+
+func (g *gplaySession) stateLocked(abis []string) *gplaySessionState {
+	if g.byABI == nil {
+		g.byABI = map[string]*gplaySessionState{}
+	}
+	key := gplayABIKey(abis)
+	st, ok := g.byABI[key]
+	if !ok {
+		st = &gplaySessionState{}
+		g.byABI[key] = st
+	}
+	return st
 }
 
 type gplayAppDetails struct {
@@ -196,7 +220,7 @@ func (a *Service) fetchFromGooglePlay(ctx context.Context, r BuildRequest, expec
 		return "", "", nil, err
 	}
 
-	foundABIs, abiErr := archiveABIs(tmpPath)
+	foundABIs, abiErr := archiveABIs(tmpPath, filepath.Join(a.c.DataDir, "tmp"))
 	if abiErr != nil {
 		os.Remove(tmpPath)
 		return "", "", nil, fmt.Errorf("invalid APK archive from Google Play: %w", abiErr)
@@ -221,49 +245,59 @@ var errGPlayUnauthorized = errors.New("google play unauthorized")
 func (a *Service) ensureGPlaySession(ctx context.Context, abis []string, forceRefresh bool) error {
 	a.gplay.mu.Lock()
 	defer a.gplay.mu.Unlock()
-	if !forceRefresh && a.gplay.authToken != "" && a.gplay.gsfID != 0 && time.Now().Before(a.gplay.expiresAt) {
+	st := a.gplay.stateLocked(abis)
+	if !forceRefresh && st.authToken != "" && st.gsfID != 0 && time.Now().Before(st.expiresAt) {
 		return nil
+	}
+	// Reset expiry and device-bound tokens before refreshing so a partial failure
+	// can never leave a half-refreshed session marked valid for subsequent requests.
+	st.expiresAt = time.Time{}
+	if forceRefresh {
+		st.deviceConfigToken = ""
+		st.dfeCookie = ""
 	}
 	sdk := a.gplaySDKVersion()
 	locale := a.gplayLocale()
 	deviceCfg := encodeGPlayDeviceConfig(abis, locale)
 
 	// Step 1: Checkin to obtain GSF Android ID and checkin consistency token.
-	if a.gplay.gsfID == 0 || forceRefresh {
+	if st.gsfID == 0 || forceRefresh {
 		gsfID, checkinTok, err := a.gplayCheckin(ctx, deviceCfg, sdk, locale)
 		if err != nil {
 			return err
 		}
-		a.gplay.gsfID = gsfID
-		a.gplay.checkinToken = checkinTok
+		st.gsfID = gsfID
+		st.checkinToken = checkinTok
+		st.deviceConfigToken = ""
+		st.dfeCookie = ""
 	}
 
 	// Step 2: Obtain auth token (either direct config token or AAS -> Auth exchange).
 	if direct := strings.TrimSpace(a.c.GPlayAuthToken); direct != "" {
-		a.gplay.authToken = direct
+		st.authToken = direct
 	} else {
-		authTok, err := a.gplayRequestAuthToken(ctx, a.gplay.gsfID, sdk)
+		authTok, err := a.gplayRequestAuthToken(ctx, st.gsfID, sdk)
 		if err != nil {
 			return err
 		}
-		a.gplay.authToken = authTok
+		st.authToken = authTok
 	}
 
 	// Step 3: Upload device configuration (best-effort if server returns a token).
-	if devTok, err := a.gplayUploadDeviceConfig(ctx, deviceCfg, abis); err == nil && devTok != "" {
-		a.gplay.deviceConfigToken = devTok
+	if devTok, err := a.gplayUploadDeviceConfig(ctx, st, deviceCfg, abis); err == nil && devTok != "" {
+		st.deviceConfigToken = devTok
 	}
 
 	// Step 4: Fetch TOC / DFE cookie (auto-accept ToS if required).
-	if err := a.gplayTOC(ctx, abis); err != nil {
+	if err := a.gplayTOC(ctx, st, abis); err != nil {
 		return err
 	}
 
-	a.gplay.expiresAt = time.Now().Add(45 * time.Minute)
+	st.expiresAt = time.Now().Add(45 * time.Minute)
 	return nil
 }
 
-func (a *Service) gplayHeadersLocked(abis []string) http.Header {
+func (a *Service) gplayHeadersLocked(st *gplaySessionState, abis []string) http.Header {
 	sdk := a.gplaySDKVersion()
 	locale := a.gplayLocale()
 	platforms := "arm64-v8a;armeabi-v7a;armeabi"
@@ -277,12 +311,12 @@ func (a *Service) gplayHeadersLocked(abis []string) http.Header {
 	ua := fmt.Sprintf("Android-Finsky/%s (api=3,versionCode=%s,sdk=%d,device=tegu,hardware=tegu,product=tegu,platformVersionRelease=%s,model=Pixel%%209a,buildId=BD4A.250405.003,isWideScreen=0,supportedAbis=%s)",
 		url.QueryEscape(gplayVendingVersionStr), gplayVendingVersion, sdk, release, platforms)
 	h := http.Header{}
-	if a.gplay.authToken != "" {
-		h.Set("Authorization", "Bearer "+a.gplay.authToken)
+	if st.authToken != "" {
+		h.Set("Authorization", "Bearer "+st.authToken)
 	}
 	h.Set("User-Agent", ua)
-	if a.gplay.gsfID != 0 {
-		h.Set("X-DFE-Device-Id", strconv.FormatUint(a.gplay.gsfID, 16))
+	if st.gsfID != 0 {
+		h.Set("X-DFE-Device-Id", strconv.FormatUint(st.gsfID, 16))
 	}
 	h.Set("Accept-Language", strings.ReplaceAll(locale, "_", "-"))
 	h.Set("X-DFE-Encoded-Targets", gplayDFETargets)
@@ -295,14 +329,14 @@ func (a *Service) gplayHeadersLocked(abis []string) http.Header {
 	h.Set("X-DFE-UserLanguages", locale)
 	h.Set("X-DFE-Request-Params", "timeoutMs=4000")
 	h.Set("X-DFE-MCCMCN", "310260")
-	if a.gplay.checkinToken != "" {
-		h.Set("X-DFE-Device-Checkin-Consistency-Token", a.gplay.checkinToken)
+	if st.checkinToken != "" {
+		h.Set("X-DFE-Device-Checkin-Consistency-Token", st.checkinToken)
 	}
-	if a.gplay.deviceConfigToken != "" {
-		h.Set("X-DFE-Device-Config-Token", a.gplay.deviceConfigToken)
+	if st.deviceConfigToken != "" {
+		h.Set("X-DFE-Device-Config-Token", st.deviceConfigToken)
 	}
-	if a.gplay.dfeCookie != "" {
-		h.Set("X-DFE-Cookie", a.gplay.dfeCookie)
+	if st.dfeCookie != "" {
+		h.Set("X-DFE-Cookie", st.dfeCookie)
 	}
 	return h
 }
@@ -381,14 +415,14 @@ func (a *Service) gplayRequestAuthToken(ctx context.Context, gsfID uint64, sdk i
 	return "", fmt.Errorf("Google Play auth returned HTTP %d without auth token", resp.StatusCode)
 }
 
-func (a *Service) gplayUploadDeviceConfig(ctx context.Context, deviceCfg []byte, abis []string) (string, error) {
+func (a *Service) gplayUploadDeviceConfig(ctx context.Context, st *gplaySessionState, deviceCfg []byte, abis []string) (string, error) {
 	var body []byte
 	body = appendProtoBytes(body, 1, deviceCfg)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, a.gplayBaseURL()+"/fdfe/uploadDeviceConfig", bytes.NewReader(body))
 	if err != nil {
 		return "", err
 	}
-	req.Header = a.gplayHeadersLocked(abis)
+	req.Header = a.gplayHeadersLocked(st, abis)
 	req.Header.Set("Content-Type", "application/x-protobuf")
 	resp, err := a.client.Do(req)
 	if err != nil {
@@ -411,13 +445,13 @@ func (a *Service) gplayUploadDeviceConfig(ctx context.Context, deviceCfg []byte,
 	return token, nil
 }
 
-func (a *Service) gplayTOC(ctx context.Context, abis []string) error {
+func (a *Service) gplayTOC(ctx context.Context, st *gplaySessionState, abis []string) error {
 	for attempt := 0; attempt < 2; attempt++ {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, a.gplayBaseURL()+"/fdfe/toc", nil)
 		if err != nil {
 			return err
 		}
-		req.Header = a.gplayHeadersLocked(abis)
+		req.Header = a.gplayHeadersLocked(st, abis)
 		resp, err := a.client.Do(req)
 		if err != nil {
 			return errors.New("Google Play toc request failed")
@@ -441,7 +475,7 @@ func (a *Service) gplayTOC(ctx context.Context, abis []string) error {
 			})
 		})
 		if cookie != "" {
-			a.gplay.dfeCookie = cookie
+			st.dfeCookie = cookie
 		}
 		if tosToken != "" && attempt == 0 {
 			form := url.Values{"tost": {tosToken}, "toscme": {"false"}}
@@ -449,7 +483,7 @@ func (a *Service) gplayTOC(ctx context.Context, abis []string) error {
 			if err != nil {
 				return err
 			}
-			acceptReq.Header = a.gplayHeadersLocked(abis)
+			acceptReq.Header = a.gplayHeadersLocked(st, abis)
 			acceptReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 			acceptResp, err := a.client.Do(acceptReq)
 			if err != nil {
@@ -466,7 +500,7 @@ func (a *Service) gplayTOC(ctx context.Context, abis []string) error {
 func (a *Service) gplaySnapshotHeaders(abis []string) http.Header {
 	a.gplay.mu.Lock()
 	defer a.gplay.mu.Unlock()
-	return a.gplayHeadersLocked(abis)
+	return a.gplayHeadersLocked(a.gplay.stateLocked(abis), abis)
 }
 
 func (a *Service) gplayDetails(ctx context.Context, pkg string, abis []string) (gplayAppDetails, error) {

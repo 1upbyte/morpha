@@ -1604,3 +1604,143 @@ func TestReadAPKPackageNameAndCappedLogTailAndAPKPureWideRetry(t *testing.T) {
 		t.Fatalf("expected second revoke of already-removed package to return error")
 	}
 }
+
+func TestArchiveABIsMonolithicCompanionAndDeflatedSplit(t *testing.T) {
+	// Monolithic pure-DEX APK containing an embedded companion .apk in assets/ must not be treated as a split archive.
+	monoPath := filepath.Join(t.TempDir(), "mono.apk")
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	w, _ := zw.Create("AndroidManifest.xml")
+	w.Write([]byte("manifest"))
+	w, _ = zw.Create("assets/wear_arm64_v8a.apk")
+	w.Write([]byte("not-even-a-zip"))
+	zw.Close()
+	if err := os.WriteFile(monoPath, buf.Bytes(), 0600); err != nil {
+		t.Fatal(err)
+	}
+	abis, err := archiveABIs(monoPath, t.TempDir())
+	if err != nil {
+		t.Fatalf("monolithic APK with companion asset failed: %v", err)
+	}
+	if len(abis) != 0 {
+		t.Fatalf("expected empty ABIs for pure-DEX monolithic APK, got %v", abis)
+	}
+
+	// Deflated nested APK inside an XAPK unpacks under tmpDir and extracts native ABI cleanly.
+	var inner bytes.Buffer
+	izw := zip.NewWriter(&inner)
+	iw, _ := izw.Create("lib/arm64-v8a/libfoo.so")
+	iw.Write([]byte("elf"))
+	izw.Close()
+
+	xapkPath := filepath.Join(t.TempDir(), "split.xapk")
+	var outer bytes.Buffer
+	ozw := zip.NewWriter(&outer)
+	fh := &zip.FileHeader{Name: "base.apk", Method: zip.Deflate}
+	ow, _ := ozw.CreateHeader(fh)
+	ow.Write(inner.Bytes())
+	ozw.Close()
+	if err := os.WriteFile(xapkPath, outer.Bytes(), 0600); err != nil {
+		t.Fatal(err)
+	}
+	tmpDir := t.TempDir()
+	abis, err = archiveABIs(xapkPath, tmpDir)
+	if err != nil {
+		t.Fatalf("deflated split archiveABIs failed: %v", err)
+	}
+	if !abis["arm64-v8a"] {
+		t.Fatalf("expected arm64-v8a from deflated nested APK, got %v", abis)
+	}
+	entries, _ := os.ReadDir(tmpDir)
+	if len(entries) != 0 {
+		t.Fatalf("expected tmpDir to be clean after archiveABIs, found %d files", len(entries))
+	}
+}
+
+func TestTOFUSignatureRotationSupport(t *testing.T) {
+	s := testStore(t)
+	ctx := context.Background()
+	v30 := strings.Repeat("a", 64)
+	v31 := strings.Repeat("b", 64)
+	evil := strings.Repeat("c", 64)
+
+	// Case 1: Pin dual-signed [v31, v30], then verify legacy split signed only with [v30].
+	pinned, _, err := s.checkOrPinSignature(ctx, "com.example.rot1", []string{v31, v30})
+	if err != nil || !pinned {
+		t.Fatalf("initial dual pin failed: pinned=%v err=%v", pinned, err)
+	}
+	if _, _, err := s.checkOrPinSignature(ctx, "com.example.rot1", []string{v30}); err != nil {
+		t.Fatalf("expected legacy v30 cert from rotated chain to pass: %v", err)
+	}
+	if _, _, err := s.checkOrPinSignature(ctx, "com.example.rot1", []string{evil}); err == nil {
+		t.Fatalf("expected unrelated cert to fail")
+	}
+
+	// Case 2: Pin legacy [v30], upgrade through dual-signed [v31, v30], then accept v31-only release.
+	if _, _, err := s.checkOrPinSignature(ctx, "com.example.rot2", []string{v30}); err != nil {
+		t.Fatalf("legacy pin failed: %v", err)
+	}
+	if _, _, err := s.checkOrPinSignature(ctx, "com.example.rot2", []string{v31, v30}); err != nil {
+		t.Fatalf("dual-signed upgrade failed: %v", err)
+	}
+	if _, _, err := s.checkOrPinSignature(ctx, "com.example.rot2", []string{v31}); err != nil {
+		t.Fatalf("expected v31-only release after dual-signed upgrade to pass: %v", err)
+	}
+}
+
+func TestGPlaySessionIsolatedPerABIAndClearsOnRefreshFailure(t *testing.T) {
+	var checkinCount int
+	var failTOC bool
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		switch r.URL.Path {
+		case "/checkin":
+			checkinCount++
+			var body []byte
+			body = append(body, (7<<3)|1)
+			body = binary.LittleEndian.AppendUint64(body, uint64(0x1000+checkinCount))
+			body = appendProtoBytes(body, 12, []byte(fmt.Sprintf("tok-%d", checkinCount)))
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(body)), Header: http.Header{}}, nil
+		case "/fdfe/uploadDeviceConfig":
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(nil)), Header: http.Header{}}, nil
+		case "/fdfe/toc":
+			if failTOC {
+				return &http.Response{StatusCode: 500, Body: io.NopCloser(bytes.NewReader(nil)), Header: http.Header{}}, nil
+			}
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(nil)), Header: http.Header{}}, nil
+		}
+		return &http.Response{StatusCode: 404, Body: io.NopCloser(bytes.NewReader(nil)), Header: http.Header{}}, nil
+	})}
+	c := defaults()
+	c.DataDir = t.TempDir()
+	c.GPlayURL = "https://gplay.example"
+	c.GPlayAuthToken = "direct-token"
+	s := testStore(t)
+	svc, err := newService(c, s, &fakeEngine{}, client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.ensureGPlaySession(context.Background(), []string{"arm64-v8a"}, false); err != nil {
+		t.Fatalf("arm64 session failed: %v", err)
+	}
+	if err := svc.ensureGPlaySession(context.Background(), []string{"armeabi-v7a"}, false); err != nil {
+		t.Fatalf("arm32 session failed: %v", err)
+	}
+	if checkinCount != 2 {
+		t.Fatalf("expected distinct checkins per ABI, got %d", checkinCount)
+	}
+	h64 := svc.gplaySnapshotHeaders([]string{"arm64-v8a"}).Get("X-DFE-Device-Id")
+	h32 := svc.gplaySnapshotHeaders([]string{"armeabi-v7a"}).Get("X-DFE-Device-Id")
+	if h64 == h32 || h64 == "" || h32 == "" {
+		t.Fatalf("expected isolated device IDs per ABI, got arm64=%q arm32=%q", h64, h32)
+	}
+
+	// Partial forceRefresh failure must invalidate expiresAt so subsequent calls re-attempt refresh.
+	failTOC = true
+	if err := svc.ensureGPlaySession(context.Background(), []string{"arm64-v8a"}, true); err == nil {
+		t.Fatalf("expected forceRefresh to fail when TOC returns 500")
+	}
+	failTOC = false
+	if err := svc.ensureGPlaySession(context.Background(), []string{"arm64-v8a"}, false); err != nil {
+		t.Fatalf("expected subsequent ensureGPlaySession to recover after failed forceRefresh: %v", err)
+	}
+}

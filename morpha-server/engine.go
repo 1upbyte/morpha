@@ -359,7 +359,7 @@ func (e *javaEngine) Patch(ctx context.Context, work string, r BuildRequest, out
 		// (e.g. APKPure) serve another DPI versionCode of the exact same versionName and ABI.
 		// When packageName and versionName already match and no patch failed, retry with --force;
 		// validateReport still enforces that every requested patch applies cleanly with 0 failures.
-		if r.VersionCode > 0 && report.Success && len(report.FailedPatches) == 0 &&
+		if r.Version != "" && report.Success && len(report.FailedPatches) == 0 &&
 			report.PackageName == r.PackageName && report.PackageVersion == r.Version {
 			fmt.Fprintln(out, "Retrying with --force for alternate DPI versionCode of matching version")
 			_ = os.RemoveAll(filepath.Join(work, "tmp"))
