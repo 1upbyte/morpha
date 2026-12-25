@@ -1,0 +1,848 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+const testSecret = "test-secret-abcdefghijklmnopqrstuvwxyz-0123456789"
+const otherSecret = "other-secret-abcdefghijklmnopqrstuvwxyz-0123456789"
+
+func testStore(t *testing.T) *Store {
+	t.Helper()
+	s, err := openStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.db.Close() })
+	return s
+}
+func requestFixture() BuildRequest {
+	return BuildRequest{PackageName: "com.example.app", Version: "1.0", APK: Input{URL: "https://example.org/input.apk"}, Bundles: []Bundle{{Source: "example/patches", Version: "1.0", Input: Input{URL: "https://example.org/patches.mpp"}, Patches: []Patch{{Name: "Test patch", Options: map[string]json.RawMessage{"enabled": json.RawMessage(`true`)}}}}}}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+func fakeClient(counter *atomic.Int32) *http.Client {
+	return &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if counter != nil {
+			counter.Add(1)
+		}
+		body := "fixture " + r.URL.Path
+		return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+	})}
+}
+
+type fakeEngine struct {
+	active, max, calls atomic.Int32
+	gate               <-chan struct{}
+	fail               bool
+}
+
+func (e *fakeEngine) Identity() string    { return "fixture-engine" }
+func (e *fakeEngine) Certificate() string { return strings.Repeat("a", 64) }
+func (e *fakeEngine) Patch(ctx context.Context, work string, r BuildRequest, log io.Writer) (EngineReport, error) {
+	n := e.active.Add(1)
+	defer e.active.Add(-1)
+	e.calls.Add(1)
+	for {
+		old := e.max.Load()
+		if n <= old || e.max.CompareAndSwap(old, n) {
+			break
+		}
+	}
+	if e.gate != nil {
+		select {
+		case <-e.gate:
+		case <-ctx.Done():
+			return EngineReport{}, ctx.Err()
+		}
+	}
+	if e.fail {
+		return EngineReport{}, errors.New("fixture patch failure")
+	}
+	applied := []string{}
+	for _, b := range r.Bundles {
+		for _, p := range b.Patches {
+			applied = append(applied, p.Name)
+		}
+	}
+	fmt.Fprintln(log, "fixture patch completed")
+	err := os.WriteFile(filepath.Join(work, "unsigned.apk"), []byte("unsigned fixture APK"), 0600)
+	return EngineReport{Success: true, PackageName: r.PackageName, PackageVersion: r.Version, AppliedPatches: applied}, err
+}
+func (e *fakeEngine) Sign(ctx context.Context, input, output string, log io.Writer) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return copyRegular(input, output)
+}
+
+func testService(t *testing.T, e Engine) (*Service, *Store) {
+	t.Helper()
+	s := testStore(t)
+	c := defaults()
+	c.DataDir = s.dir
+	c.CleanupIntervalSec = 3600
+	c.BuildTimeoutSecs = 5
+	if err := s.addToken("phone", testSecret); err != nil {
+		t.Fatal(err)
+	}
+	a, err := newService(c, s, e, fakeClient(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return a, s
+}
+func call(h http.Handler, method, path, secret string, body []byte) *httptest.ResponseRecorder {
+	r := httptest.NewRequest(method, path, bytes.NewReader(body))
+	if secret != "" {
+		r.Header.Set("Authorization", "Bearer "+secret)
+	}
+	r.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	return w
+}
+func waitJob(t *testing.T, s *Store, id, status string) Job {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		j, err := s.get(context.Background(), id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if j.Status == status {
+			return j
+		}
+		if j.Status == "failed" {
+			t.Fatalf("build failed: %s", j.Error)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("job %s did not reach %s", id, status)
+	return Job{}
+}
+
+func TestConfigEnvironmentAndValidation(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(path, []byte(`{"data_dir":"./local","max_parallel_builds":3,"tokens":{"phone":"`+testSecret+`"}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("MORPHA_MAX_PARALLEL_BUILDS", "4")
+	t.Setenv("MORPHA_PROXY_URL", "http://proxy.example:3128")
+	c, err := loadConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.MaxParallelBuilds != 4 || c.ProxyURL != "http://proxy.example:3128" || c.Tokens["phone"] != testSecret || !filepath.IsAbs(c.DataDir) {
+		t.Fatal("configuration precedence failed")
+	}
+	t.Setenv("MORPHA_TOKENS", `{"second":"`+otherSecret+`"}`)
+	c, err = loadConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(c.Tokens) != 1 || c.Tokens["second"] != otherSecret {
+		t.Fatal("environment tokens must replace the map")
+	}
+	t.Setenv("MORPHA_BUILD_CPUS", "0")
+	if _, err = loadConfig(path); err == nil {
+		t.Fatal("invalid resource limit accepted")
+	}
+}
+
+func TestTokenOverrideRemovalAndRevocation(t *testing.T) {
+	s := testStore(t)
+	ctx := context.Background()
+	if err := s.addToken("phone", testSecret); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.syncTokens(map[string]string{"phone": otherSecret}); err != nil {
+		t.Fatal(err)
+	}
+	if s.authorized(ctx, testSecret) || !s.authorized(ctx, otherSecret) {
+		t.Fatal("configuration did not replace imperative token")
+	}
+	if err := s.addToken("phone", testSecret); err == nil {
+		t.Fatal("CLI replaced configured token")
+	}
+	if err := s.syncTokens(nil); err != nil {
+		t.Fatal(err)
+	}
+	if s.authorized(ctx, testSecret) || s.authorized(ctx, otherSecret) {
+		t.Fatal("removed config resurrected old token")
+	}
+	if err := s.addToken("phone", testSecret); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.revokeToken("phone"); err != nil {
+		t.Fatal(err)
+	}
+	if s.authorized(ctx, testSecret) {
+		t.Fatal("revoked token accepted")
+	}
+	var stored string
+	if err := s.addToken("another", otherSecret); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.db.QueryRow(`SELECT hash FROM tokens WHERE name='another'`).Scan(&stored); err != nil {
+		t.Fatal(err)
+	}
+	if stored == otherSecret || len(stored) != 64 {
+		t.Fatal("plaintext token stored")
+	}
+	if err := s.syncTokens(map[string]string{"a": testSecret, "b": testSecret}); err == nil {
+		t.Fatal("duplicate secrets accepted")
+	}
+	if !s.authorized(ctx, otherSecret) {
+		t.Fatal("failed reconciliation was not transactional")
+	}
+}
+
+func TestAllEndpointsRequireToken(t *testing.T) {
+	a, _ := testService(t, &fakeEngine{})
+	h := a.handler()
+	for _, path := range []string{"/", "/healthz", "/v1/builds", "/v1/builds/" + randomID(), "/v1/builds/" + randomID() + "/apk", "/v1/builds/" + randomID() + "/logs", "/data/morpha.db", "/unknown"} {
+		for _, method := range []string{"GET", "POST", "HEAD", "OPTIONS"} {
+			w := call(h, method, path, "", nil)
+			if w.Code != 401 {
+				t.Fatalf("%s %s leaked without auth: %d", method, path, w.Code)
+			}
+		}
+	}
+	if w := call(h, "GET", "/healthz", testSecret, nil); w.Code != 200 {
+		t.Fatal(w.Body.String())
+	}
+	if w := call(h, "GET", "/healthz", otherSecret, nil); w.Code != 401 {
+		t.Fatal("wrong token accepted")
+	}
+}
+
+func TestConcurrentDedupAndIndependentSelections(t *testing.T) {
+	s := testStore(t)
+	r := requestFixture()
+	if err := r.normalize(); err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	var created atomic.Int32
+	ids := make(chan string, 40)
+	for i := 0; i < 40; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			j, reused, err := s.submit(context.Background(), r, "engine-a")
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			if !reused {
+				created.Add(1)
+			}
+			ids <- j.ID
+		}()
+	}
+	wg.Wait()
+	close(ids)
+	if created.Load() != 1 {
+		t.Fatalf("created %d copies", created.Load())
+	}
+	id := ""
+	for got := range ids {
+		if id != "" && id != got {
+			t.Fatal("dedup IDs differ")
+		}
+		id = got
+	}
+	original, _ := json.Marshal(r)
+	family := r.family()
+	after, _ := json.Marshal(r)
+	if !bytes.Equal(original, after) {
+		t.Fatal("computing history mutated the request")
+	}
+	next := requestFixture()
+	next.Version = "2.0"
+	next.Bundles[0].Version = "2.0"
+	if next.family() != family {
+		t.Fatal("new versions split configuration history")
+	}
+	next.Bundles[0].Patches[0].Options["enabled"] = json.RawMessage(`false`)
+	if next.family() == family {
+		t.Fatal("different options mixed histories")
+	}
+	j, reused, err := s.submit(context.Background(), next, "engine-a")
+	if err != nil || reused || j.ID == id {
+		t.Fatalf("different selections reused: %v", err)
+	}
+	if _, reused, err = s.submit(context.Background(), r, "engine-b"); err != nil || reused {
+		t.Fatal("new engine incorrectly reused old build")
+	}
+}
+
+func TestBuildLifecycleSharedDownloadsAndRange(t *testing.T) {
+	e := &fakeEngine{}
+	a, s := testService(t, e)
+	if err := s.addToken("second", otherSecret); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	wg := a.run(ctx)
+	defer func() { cancel(); wg.Wait() }()
+	body, _ := json.Marshal(requestFixture())
+	w := call(a.handler(), "POST", "/v1/builds", testSecret, body)
+	if w.Code != 202 {
+		t.Fatal(w.Body.String())
+	}
+	var submitted struct {
+		Job    Job  `json:"job"`
+		Reused bool `json:"reused"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &submitted); err != nil {
+		t.Fatal(err)
+	}
+	j := waitJob(t, s, submitted.Job.ID, "succeeded")
+	if j.Attempts != 1 || len(j.Result) == 0 {
+		t.Fatal("result or attempt count missing")
+	}
+	w = call(a.handler(), "POST", "/v1/builds", otherSecret, body)
+	if w.Code != 200 {
+		t.Fatal("second phone could not reuse result")
+	}
+	if e.calls.Load() != 1 {
+		t.Fatal("duplicate build executed")
+	}
+	if _, err := s.db.Exec(`UPDATE jobs SET last_fetch_at=1 WHERE id=?`, j.ID); err != nil {
+		t.Fatal(err)
+	}
+	r := httptest.NewRequest("GET", "/v1/builds/"+j.ID+"/apk", nil)
+	r.Header.Set("Authorization", "Bearer "+otherSecret)
+	r.Header.Set("Range", "bytes=0-7")
+	w = httptest.NewRecorder()
+	a.handler().ServeHTTP(w, r)
+	if w.Code != 206 || w.Body.String() != "unsigned" || w.Header().Get("ETag") == "" {
+		t.Fatalf("resume failed %d %q", w.Code, w.Body.String())
+	}
+	got, _ := s.get(context.Background(), j.ID)
+	if got.LastFetchAt <= 1 {
+		t.Fatal("download did not refresh expiry")
+	}
+	if w = call(a.handler(), "GET", "/v1/builds/"+j.ID+"/logs", otherSecret, nil); w.Code != 200 || !strings.Contains(w.Body.String(), "completed") {
+		t.Fatal("shared logs unavailable")
+	}
+	work, _ := os.ReadDir(filepath.Join(s.dir, "work"))
+	tmp, _ := os.ReadDir(filepath.Join(s.dir, "tmp"))
+	if len(work) != 0 || len(tmp) != 0 {
+		t.Fatal("build left scratch files")
+	}
+	if _, err := os.Stat(filepath.Join(s.dir, "jobs", j.ID, "unsigned.apk")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("unsigned output was retained")
+	}
+}
+
+func TestParallelCapAndCacheSharing(t *testing.T) {
+	gate := make(chan struct{})
+	e := &fakeEngine{gate: gate}
+	a, s := testService(t, e)
+	var fetches atomic.Int32
+	a.client = fakeClient(&fetches)
+	ctx, cancel := context.WithCancel(context.Background())
+	wg := a.run(ctx)
+	defer func() { cancel(); wg.Wait() }()
+	ids := []string{}
+	for i := 0; i < 5; i++ {
+		r := requestFixture()
+		r.Bundles[0].Patches[0].Options["enabled"] = json.RawMessage(fmt.Sprintf("%d", i))
+		j, _, err := s.submit(ctx, r, e.Identity())
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, j.ID)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for e.active.Load() < 2 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if e.active.Load() != 2 || e.max.Load() != 2 {
+		t.Fatalf("parallel cap not reached/enforced: %d", e.max.Load())
+	}
+	close(gate)
+	for _, id := range ids {
+		waitJob(t, s, id, "succeeded")
+	}
+	if e.max.Load() > 2 {
+		t.Fatal("too many concurrent workers")
+	}
+	if fetches.Load() != 2 {
+		t.Fatalf("shared inputs downloaded %d times", fetches.Load())
+	}
+}
+
+func TestRestartRetriesInterruptedBuild(t *testing.T) {
+	a, s := testService(t, &fakeEngine{})
+	r := requestFixture()
+	j, _, err := s.submit(context.Background(), r, a.engine.Identity())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.claim(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	orphan := filepath.Join(s.dir, "work", j.ID)
+	os.MkdirAll(orphan, 0700)
+	os.WriteFile(filepath.Join(orphan, "partial"), []byte("partial"), 0600)
+	s2, err := openStore(s.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s2.db.Close()
+	a2, err := newService(a.c, s2, &fakeEngine{}, fakeClient(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = a2.startup(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = os.Stat(orphan); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("orphaned workspace retained")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	wg := a2.run(ctx)
+	defer func() { cancel(); wg.Wait() }()
+	recovered := waitJob(t, s2, j.ID, "succeeded")
+	if recovered.Attempts != 2 {
+		t.Fatalf("attempts = %d", recovered.Attempts)
+	}
+}
+
+func TestFailedBuildCanBeResubmitted(t *testing.T) {
+	e := &fakeEngine{fail: true}
+	a, s := testService(t, e)
+	j, _, err := s.submit(context.Background(), requestFixture(), e.Identity())
+	if err != nil {
+		t.Fatal(err)
+	}
+	j, err = s.claim(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.build(context.Background(), j)
+	failed, err := s.get(context.Background(), j.ID)
+	if err != nil || failed.Status != "failed" || failed.Error == "" {
+		t.Fatalf("failure not persisted: %+v %v", failed, err)
+	}
+	next, reused, err := s.submit(context.Background(), requestFixture(), e.Identity())
+	if err != nil || reused || next.ID == j.ID {
+		t.Fatal("failed build was reused")
+	}
+}
+
+func TestRetentionSeparatesConfigurationsAndRefreshesCache(t *testing.T) {
+	a, s := testService(t, &fakeEngine{})
+	now := time.Now()
+	r := requestFixture()
+	ids := []string{}
+	for i := 0; i < 3; i++ {
+		r.Version = fmt.Sprint(i)
+		j, _, err := s.submit(context.Background(), r, a.engine.Identity())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = s.finish(j.ID, "succeeded", "", BuildResult{SHA256: strings.Repeat("a", 64)}); err != nil {
+			t.Fatal(err)
+		}
+		s.db.Exec(`UPDATE jobs SET updated_at=?,completed_at=? WHERE id=?`, now.Add(time.Duration(i-3)*time.Hour).Unix(), now.Add(time.Duration(i-3)*time.Hour).UnixNano(), j.ID)
+		dir := filepath.Join(s.dir, "jobs", j.ID)
+		os.MkdirAll(dir, 0700)
+		os.WriteFile(filepath.Join(dir, "result.apk"), []byte("result"), 0600)
+		ids = append(ids, j.ID)
+	}
+	r.Bundles[0].Patches[0].Options["enabled"] = json.RawMessage(`false`)
+	other, _, err := s.submit(context.Background(), r, a.engine.Identity())
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.finish(other.ID, "succeeded", "", nil)
+	path, _, err := a.cached(context.Background(), r.APK, "apk:example", "1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.db.Exec(`UPDATE cache SET last_used_at=1`)
+	if _, _, err = a.cached(context.Background(), r.APK, "apk:example", "1"); err != nil {
+		t.Fatal(err)
+	}
+	if err = a.cleanup(now); err != nil {
+		t.Fatal(err)
+	}
+	old, _ := s.get(context.Background(), ids[0])
+	if old.Status != "expired" {
+		t.Fatal("third version retained")
+	}
+	for _, id := range append(ids[1:], other.ID) {
+		got, _ := s.get(context.Background(), id)
+		if got.Status != "succeeded" {
+			t.Fatal("configuration histories mixed")
+		}
+	}
+	if _, err = os.Stat(path); err != nil {
+		t.Fatal("cache reuse did not reset expiry")
+	}
+	s.db.Exec(`UPDATE jobs SET last_fetch_at=1 WHERE id=?`, ids[2])
+	if err = a.cleanup(now); err != nil {
+		t.Fatal(err)
+	}
+	expired, _ := s.get(context.Background(), ids[2])
+	if expired.Status != "expired" {
+		t.Fatal("idle latest version never expired")
+	}
+	s.db.Exec(`UPDATE cache SET last_used_at=1`)
+	if err = a.cleanup(now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("idle cache retained")
+	}
+}
+
+func TestDownloadHashMismatchCleansTemporaryFiles(t *testing.T) {
+	a, _ := testService(t, &fakeEngine{})
+	in := requestFixture().APK
+	in.SHA256 = strings.Repeat("0", 64)
+	if _, _, err := a.cached(context.Background(), in, "fixture", "1"); err == nil {
+		t.Fatal("mismatched digest accepted")
+	}
+	for _, dir := range []string{"tmp", "cache"} {
+		entries, err := os.ReadDir(filepath.Join(a.c.DataDir, dir))
+		if err != nil || len(entries) != 0 {
+			t.Fatal("failed download left artifacts")
+		}
+	}
+}
+
+func TestWorkerFilesRejectSymlinksHardlinksAndDevices(t *testing.T) {
+	dir := t.TempDir()
+	secret := filepath.Join(dir, "secret")
+	os.WriteFile(secret, []byte("unchanged"), 0600)
+	symlink := filepath.Join(dir, "symlink")
+	if err := os.Symlink(secret, symlink); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := regularFile(symlink); err == nil {
+		t.Fatal("symlink accepted")
+	}
+	if err := writeRegular(symlink, []byte("changed")); err == nil {
+		t.Fatal("symlink write accepted")
+	}
+	hardlink := filepath.Join(dir, "hardlink")
+	if err := os.Link(secret, hardlink); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeRegular(hardlink, []byte("changed")); err == nil {
+		t.Fatal("hardlink write accepted")
+	}
+	data, _ := os.ReadFile(secret)
+	if string(data) != "unchanged" {
+		t.Fatal("link rejection occurred after truncation")
+	}
+	if f, err := regularFile("/dev/null"); err == nil {
+		f.Close()
+		t.Fatal("device file accepted")
+	}
+}
+
+func TestPartialAndWrongVersionReportsFail(t *testing.T) {
+	r := requestFixture()
+	report := EngineReport{Success: true, PackageName: r.PackageName, PackageVersion: r.Version, AppliedPatches: []string{"Test patch", "Dependency"}}
+	if err := validateReport(r, report); err != nil {
+		t.Fatal(err)
+	}
+	report.AppliedPatches = nil
+	if err := validateReport(r, report); err == nil {
+		t.Fatal("omitted patch accepted")
+	}
+	report.AppliedPatches = []string{"Test patch"}
+	report.PackageVersion = "wrong"
+	if err := validateReport(r, report); err == nil {
+		t.Fatal("wrong APK version accepted")
+	}
+}
+
+func TestPublicURLAndAddressRules(t *testing.T) {
+	for _, raw := range []string{"file:///etc/passwd", "ftp://example.org/a", "http://127.0.0.1/a", "http://[::1]/a", "http://169.254.169.254/latest", "http://localhost/a", "http://foo.local/a", "http://user:pass@example.org/a", "https://example.org/a#fragment", "http://[::ffff:127.0.0.1]/a"} {
+		if _, err := publicURL(raw); err == nil {
+			t.Errorf("accepted %s", raw)
+		}
+	}
+	for _, ip := range []string{"10.0.0.1", "100.100.100.200", "192.168.0.1", "198.18.0.1", "::1", "fd00::1", "64:ff9b::a00:1", "2002:7f00:1::", "2001:db8::1"} {
+		if publicIP(netip.MustParseAddr(ip)) {
+			t.Errorf("accepted %s", ip)
+		}
+	}
+	for _, ip := range []string{"1.1.1.1", "8.8.8.8", "2606:4700:4700::1111"} {
+		if !publicIP(netip.MustParseAddr(ip)) {
+			t.Errorf("rejected public %s", ip)
+		}
+	}
+}
+
+func TestDownloaderPinsDNSAndRejectsRedirectToPrivate(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/redirect" {
+			http.Redirect(w, r, "http://127.0.0.1/private", 302)
+			return
+		}
+		if r.Host != "public.example" {
+			t.Errorf("Host lost: %s", r.Host)
+		}
+		io.WriteString(w, "fixture")
+	}))
+	defer srv.Close()
+	var dialed string
+	tr := &publicTransport{lookup: func(context.Context, string) ([]netip.Addr, error) {
+		return []netip.Addr{netip.MustParseAddr("1.1.1.1")}, nil
+	}, dial: func(ctx context.Context, network, addr string) (net.Conn, error) {
+		dialed = addr
+		return (&net.Dialer{}).DialContext(ctx, network, srv.Listener.Addr().String())
+	}}
+	c := &http.Client{Transport: tr}
+	resp, err := c.Get("http://public.example/file")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if dialed != "1.1.1.1:80" {
+		t.Fatalf("DNS not pinned: %s", dialed)
+	}
+	if resp, err = c.Get("http://public.example/redirect"); err == nil {
+		resp.Body.Close()
+		t.Fatal("private redirect followed")
+	}
+	tr.lookup = func(context.Context, string) ([]netip.Addr, error) {
+		return []netip.Addr{netip.MustParseAddr("1.1.1.1"), netip.MustParseAddr("127.0.0.1")}, nil
+	}
+	if resp, err = c.Get("http://public.example/file"); err == nil {
+		resp.Body.Close()
+		t.Fatal("mixed private DNS answer accepted")
+	}
+}
+
+func TestProxyReceivesPinnedDestination(t *testing.T) {
+	var target, host string
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		target = r.Host
+		if r.Method != http.MethodConnect {
+			t.Error("expected CONNECT")
+		}
+		conn, rw, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer conn.Close()
+		rw.WriteString("HTTP/1.1 200 Connection Established\r\n\r\n")
+		rw.Flush()
+		inner, err := http.ReadRequest(rw.Reader)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		host = inner.Host
+		rw.WriteString("HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\nproxied")
+		rw.Flush()
+	}))
+	defer proxy.Close()
+	client, err := newDownloadClient(proxy.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr := client.Transport.(*publicTransport)
+	tr.lookup = func(context.Context, string) ([]netip.Addr, error) {
+		return []netip.Addr{netip.MustParseAddr("1.1.1.1")}, nil
+	}
+	resp, err := client.Get("http://public.example/file")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if target != "1.1.1.1:80" || host != "public.example" {
+		t.Fatalf("proxy DNS pinning failed target=%q host=%q", target, host)
+	}
+}
+
+func TestMalformedRequestsAndPagination(t *testing.T) {
+	a, s := testService(t, &fakeEngine{})
+	h := a.handler()
+	for _, body := range []string{`{}`, `{"unknown":1}`, `{} {}`, strings.Repeat("x", (1<<20)+1)} {
+		if w := call(h, "POST", "/v1/builds", testSecret, []byte(body)); w.Code != 400 {
+			t.Fatalf("invalid JSON status %d", w.Code)
+		}
+	}
+	for i := 0; i < 3; i++ {
+		r := requestFixture()
+		r.Version = fmt.Sprint(i)
+		if _, _, err := s.submit(context.Background(), r, a.engine.Identity()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	seen := map[string]bool{}
+	cursor := ""
+	for i := 0; i < 3; i++ {
+		w := call(h, "GET", "/v1/builds?limit=1&before="+cursor, testSecret, nil)
+		if w.Code != 200 {
+			t.Fatal(w.Body.String())
+		}
+		var page struct {
+			Jobs []Job  `json:"jobs"`
+			Next string `json:"next_cursor"`
+		}
+		json.Unmarshal(w.Body.Bytes(), &page)
+		if len(page.Jobs) != 1 || seen[page.Jobs[0].ID] {
+			t.Fatal("pagination skipped/repeated build")
+		}
+		seen[page.Jobs[0].ID] = true
+		cursor = page.Next
+	}
+}
+
+func TestExactOptionNumbersAndRejectedFallbackWarnings(t *testing.T) {
+	r := requestFixture()
+	r.Bundles[0].Patches[0].Options["number"] = json.RawMessage(`9007199254740993`)
+	if err := r.normalize(); err != nil {
+		t.Fatal(err)
+	}
+	if string(r.Bundles[0].Patches[0].Options["number"]) != "9007199254740993" {
+		t.Fatal("option integer lost precision")
+	}
+	var output bytes.Buffer
+	watch := &optionLog{out: &output}
+	for _, part := range []string{"WARN: Failed to dese", "rialize opt", "ion enabled; using default\n"} {
+		if _, err := watch.Write([]byte(part)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !watch.invalid {
+		t.Fatal("split option rejection warning was not caught")
+	}
+}
+
+func TestLogCapAndActiveFileRetention(t *testing.T) {
+	var output bytes.Buffer
+	log := &cappedLog{out: &output, remaining: 1024}
+	var wg sync.WaitGroup
+	for i := 0; i < 10; i++ {
+		wg.Add(1)
+		go func() { defer wg.Done(); log.Write(bytes.Repeat([]byte("x"), 512)) }()
+	}
+	wg.Wait()
+	if output.Len() > 1100 || strings.Count(output.String(), "[build log truncated]") != 1 {
+		t.Fatal("log was not bounded")
+	}
+	a, s := testService(t, &fakeEngine{})
+	job, _, err := s.submit(context.Background(), requestFixture(), a.engine.Identity())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = s.finish(job.ID, "succeeded", "", nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.db.Exec(`UPDATE jobs SET last_fetch_at=1 WHERE id=?`, job.ID); err != nil {
+		t.Fatal(err)
+	}
+	a.files.RLock()
+	done := make(chan error, 1)
+	go func() { done <- a.cleanup(time.Now()) }()
+	select {
+	case err = <-done:
+		if err != nil {
+			a.files.RUnlock()
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		a.files.RUnlock()
+		t.Fatal("retention blocked behind an active transfer")
+	}
+	active, _ := s.get(context.Background(), job.ID)
+	if active.Status != "succeeded" {
+		a.files.RUnlock()
+		t.Fatal("active files were expired")
+	}
+	a.files.RUnlock()
+	if err = a.cleanup(time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := s.get(context.Background(), job.ID)
+	if got.Status != "expired" {
+		t.Fatal("eligible file was not expired after the transfer")
+	}
+}
+
+func TestMissingOutputDirectoryIsExpiredOnRestart(t *testing.T) {
+	a, s := testService(t, &fakeEngine{})
+	request := requestFixture()
+	job, _, err := s.submit(context.Background(), request, a.engine.Identity())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = s.finish(job.ID, "succeeded", "", nil); err != nil {
+		t.Fatal(err)
+	}
+	if err = a.startup(); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := s.get(context.Background(), job.ID)
+	if got.Status != "expired" {
+		t.Fatal("missing result was advertised as usable")
+	}
+	next, reused, err := s.submit(context.Background(), request, a.engine.Identity())
+	if err != nil || reused || next.ID == job.ID {
+		t.Fatal("expired result was reused")
+	}
+}
+
+func TestHTTPSCertificateValidationAndProxyPrivateRejection(t *testing.T) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, "must not be accepted") }))
+	defer server.Close()
+	transport := &publicTransport{lookup: func(context.Context, string) ([]netip.Addr, error) {
+		return []netip.Addr{netip.MustParseAddr("1.1.1.1")}, nil
+	}, dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, network, server.Listener.Addr().String())
+	}}
+	client := &http.Client{Transport: transport}
+	if response, err := client.Get("https://public.example/file"); err == nil {
+		response.Body.Close()
+		t.Fatal("untrusted/wrong-host TLS certificate accepted")
+	}
+	var contacted atomic.Bool
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { contacted.Store(true); http.Error(w, "unexpected", 500) }))
+	defer proxy.Close()
+	client, err := newDownloadClient(proxy.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client.Transport.(*publicTransport).lookup = func(context.Context, string) ([]netip.Addr, error) {
+		return []netip.Addr{netip.MustParseAddr("169.254.169.254")}, nil
+	}
+	if response, err := client.Get("https://metadata.example/file"); err == nil {
+		response.Body.Close()
+		t.Fatal("private destination accepted through proxy")
+	}
+	if contacted.Load() {
+		t.Fatal("proxy was contacted before rejecting private destination")
+	}
+}

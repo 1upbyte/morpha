@@ -1,0 +1,32 @@
+services:
+  server:
+    build: .
+    restart: unless-stopped
+    init: true
+    command: ["-config", "/config/config.json", "serve"]
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - data:/data
+      - ./config.json:/config/config.json:ro
+      - ./secrets:/secrets:ro
+    environment:
+      MORPHA_KEYSTORE_PASSWORD: ${MORPHA_KEYSTORE_PASSWORD?Set the keystore password (empty is allowed)}
+      MORPHA_KEY_PASSWORD: ${MORPHA_KEY_PASSWORD?Set the key entry password (empty is allowed)}
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+      - seccomp=./deploy/docker-seccomp.json
+      # NSjail needs nested mounts/user namespaces. No host capabilities or
+      # Docker socket are granted. See README for host requirements.
+      - apparmor=unconfined
+    mem_limit: 10g
+    cpus: 4
+    pids_limit: 1024
+    stop_grace_period: 15s
+
+volumes:
+  data:

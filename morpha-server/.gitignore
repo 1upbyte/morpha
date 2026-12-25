@@ -1,0 +1,13 @@
+/.cache/
+/data/
+/morpha-server
+/config.json
+/secrets/
+/test-artifacts/
+/coverage.out
+/.env
+*.keystore
+*.jks
+*.bks
+*.p12
+*.pfx

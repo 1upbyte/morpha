@@ -1,0 +1,17 @@
+{
+  "listen": ":8080",
+  "data_dir": "/data",
+  "proxy_url": "",
+  "max_parallel_builds": 2,
+  "build_memory_mb": 4096,
+  "build_cpus": 2,
+  "build_timeout_seconds": 1800,
+  "keep_versions": 2,
+  "expiry_days": 30,
+  "cleanup_interval_seconds": 3600,
+  "max_log_bytes": 2097152,
+  "tokens": {},
+  "keystore": "/secrets/signing.p12",
+  "keystore_type": "PKCS12",
+  "keystore_alias": "Morphe"
+}

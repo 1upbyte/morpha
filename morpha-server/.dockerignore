@@ -1,0 +1,14 @@
+.cache
+.git
+data
+secrets
+config.json
+.env
+*.keystore
+*.jks
+*.bks
+*.p12
+*.pfx
+test-artifacts
+morpha-server
+coverage.out
