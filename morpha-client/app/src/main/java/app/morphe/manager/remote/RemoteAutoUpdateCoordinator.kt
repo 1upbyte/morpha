@@ -82,8 +82,14 @@ class RemoteAutoUpdateCoordinator(
 
             if (!hasPatchUpdate && !hasNewerAppVersion) continue
 
+            val installedStillOffered = installed.version.isNotBlank() &&
+                offeredTargets.any { it.target.version == installed.version }
             val chosenVersion = when {
-                hasNewerAppVersion && recommendedVersion != null -> recommendedVersion
+                hasNewerAppVersion -> recommendedVersion
+                hasPatchUpdate && installedStillOffered -> installed.version
+                hasPatchUpdate && recommendedVersion != null &&
+                    (installed.version.isBlank() || compareVersions(recommendedVersion, installed.version) >= 0) ->
+                    recommendedVersion
                 hasPatchUpdate && installed.version.isNotBlank() -> installed.version
                 else -> recommendedVersion
             } ?: continue
@@ -106,7 +112,12 @@ class RemoteAutoUpdateCoordinator(
                 .distinct()
                 .toList()
 
-            if (activeJobs.any { it.packageName == installed.originalPackageName && it.version == chosenVersion }) {
+            if (activeJobs.any {
+                    it.packageName == installed.originalPackageName &&
+                        it.version == chosenVersion &&
+                        (it.targetPackageName == null || it.targetPackageName == installed.currentPackageName)
+                }
+            ) {
                 Log.d(
                     LOG_TAG,
                     "RemoteAutoUpdateCoordinator: active build already exists for ${installed.originalPackageName} $chosenVersion"

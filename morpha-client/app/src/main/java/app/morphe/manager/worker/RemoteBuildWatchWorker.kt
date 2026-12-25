@@ -146,16 +146,20 @@ class RemoteBuildWatchWorker(
             return
         }
 
-        // Attempt silent background update for auto-submitted builds when eligible.
-        if (tracked.autoSubmitted && prefs.remoteAutoBuildEnabled.get()) {
+        // Attempt silent background update ONLY when an existing install matches the signing cert,
+        // so background auto-update never silently re-installs an app the user uninstalled.
+        val displayVersion = pkgInfo?.versionName?.takeIf { it.isNotBlank() } ?: result.version
+        if (compat is SigningCompatibility.Matches &&
+            tracked.autoSubmitted &&
+            prefs.remoteAutoBuildEnabled.get()
+        ) {
             val installedType = trySilentBackgroundInstall(apkFile, outputPackage, tracked)
             if (installedType != null) {
-                val installedVersion = pkgInfo?.versionName?.takeIf { it.isNotBlank() } ?: result.version
                 remoteBuildRepository.markInstalled(remote.id)
-                recordInstalledBuild(apkFile, outputPackage, installedVersion, tracked, installedType)
+                recordInstalledBuild(apkFile, outputPackage, displayVersion, tracked, installedType)
                 notifyBuildStatus(
                     jobId = remote.id,
-                    title = "Updated $outputPackage $installedVersion",
+                    title = "Updated $outputPackage $displayVersion",
                     text = "Patched remotely and updated automatically."
                 )
                 return
@@ -164,7 +168,7 @@ class RemoteBuildWatchWorker(
 
         notifyBuildStatus(
             jobId = remote.id,
-            title = "Build ready: $outputPackage ${result.version}",
+            title = "Build ready: $outputPackage $displayVersion",
             text = "Tap to install your remotely patched app."
         )
     }
@@ -218,9 +222,8 @@ class RemoteBuildWatchWorker(
     ) {
         runCatching {
             val selection = remoteBuildRepository.decodeSelectedPatches(tracked)
-            val isClone = outputPackage != tracked.packageName &&
-                tracked.targetPackageName?.let { it != outputPackage } != false &&
-                !outputPackage.startsWith("app.morphe.android.")
+            val isClone = installedAppRepository.get(outputPackage)?.isClone
+                ?: (outputPackage != tracked.packageName && !outputPackage.startsWith("app.morphe.android."))
             installedAppRepository.recordPatchedBuild(
                 apk = apkFile,
                 currentPackageName = outputPackage,
