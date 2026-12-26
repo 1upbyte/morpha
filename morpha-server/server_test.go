@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -1141,7 +1142,11 @@ func TestHybridGPlayPrimaryAndAPKPureFallback(t *testing.T) {
 				return respBytes(200, makeGPlayCheckinResp(0x123456789abcdef0, "checkin-tok")), nil
 			case "/auth":
 				b, _ := io.ReadAll(r.Body)
-				if strings.Contains(string(b), "oauth2_4") {
+				form, _ := url.ParseQuery(string(b))
+				if strings.HasPrefix(form.Get("Token"), "oauth2_4") {
+					if form.Get("ACCESS_TOKEN") != "1" || form.Get("add_account") != "1" || form.Get("has_permission") != "1" || form.Get("accountType") != "HOSTED_OR_GOOGLE" || len(form.Get("androidId")) != 16 {
+						return respBytes(403, []byte("Error=BadAuthentication\n")), nil
+					}
 					return respBytes(200, []byte("Token=aas_et/reusable-token\n")), nil
 				}
 				return respBytes(200, []byte("Auth=ya29.session-token\n")), nil

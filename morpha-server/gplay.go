@@ -5,6 +5,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha1"
 	"crypto/sha256"
 	"encoding/base64"
@@ -131,29 +132,41 @@ func exchangeGPlayOAuthToken(ctx context.Context, client *http.Client, baseURL, 
 	if sdkVersion <= 0 {
 		sdkVersion = defaultGPlaySDKVersion
 	}
+	var aidBytes [8]byte
+	if _, err := rand.Read(aidBytes[:]); err != nil {
+		return "", err
+	}
+	androidID := hex.EncodeToString(aidBytes[:])
 	form := url.Values{
+		"accountType":                 {"HOSTED_OR_GOOGLE"},
 		"Email":                       {strings.TrimSpace(email)},
 		"Token":                       {strings.TrimSpace(oauthToken)},
-		"access_token":                {"1"},
+		"ACCESS_TOKEN":                {"1"},
+		"add_account":                 {"1"},
+		"has_permission":              {"1"},
 		"app":                         {"com.google.android.gms"},
 		"callerPkg":                   {"com.google.android.gms"},
 		"callerSig":                   {gplayClientSig},
 		"client_sig":                  {gplayClientSig},
+		"androidId":                   {androidID},
 		"device_country":              {"us"},
-		"droidguard_results":          {"null"},
+		"operatorCountry":             {"us"},
+		"droidguard_results":          {"dummy123"},
 		"get_accountid":               {"1"},
 		"google_play_services_version": {strconv.Itoa(gplayGSFVersion)},
 		"lang":                        {"en"},
 		"sdk_version":                 {strconv.Itoa(sdkVersion)},
 		"service":                     {"ac2dm"},
+		"source":                      {"android"},
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/auth", strings.NewReader(form.Encode()))
 	if err != nil {
 		return "", err
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Accept-Encoding", "identity")
 	req.Header.Set("app", "com.google.android.gms")
-	req.Header.Set("User-Agent", "GoogleAuth/1.4 (tegu BD4A.250405.003)")
+	req.Header.Set("User-Agent", "GoogleAuth/1.4")
 	resp, err := client.Do(req)
 	if err != nil {
 		return "", fmt.Errorf("Google Play auth request failed: %w", err)
@@ -820,25 +833,95 @@ func encodeGPlayDeviceConfig(abis []string, locale string) []byte {
 		abis = []string{"arm64-v8a", "armeabi-v7a", "armeabi"}
 	}
 	var b []byte
-	b = appendProtoVarint(b, 1, 3)         // touchScreen
-	b = appendProtoVarint(b, 2, 1)         // keyboard
-	b = appendProtoVarint(b, 3, 1)         // navigation
-	b = appendProtoVarint(b, 4, 2)         // screenLayout
-	b = appendProtoVarint(b, 5, 0)         // hasHardKeyboard
-	b = appendProtoVarint(b, 6, 0)         // hasFiveWayNavigation
-	b = appendProtoVarint(b, 7, 420)       // screenDensity
-	b = appendProtoVarint(b, 8, 196610)    // glEsVersion 3.2
-	for _, lib := range []string{"android.test.base", "android.test.runner", "org.apache.http.legacy", "com.google.android.gms", "com.google.android.camera.extensions", "com.google.pixel.camera.services.cameraidremapper"} {
+	b = appendProtoVarint(b, 1, 3)      // touchScreen (FINGER)
+	b = appendProtoVarint(b, 2, 1)      // keyboard (NOKEYS)
+	b = appendProtoVarint(b, 3, 1)      // navigation (NONAV)
+	b = appendProtoVarint(b, 4, 2)      // screenLayout (NORMAL)
+	b = appendProtoVarint(b, 5, 0)      // hasHardKeyboard
+	b = appendProtoVarint(b, 6, 0)      // hasFiveWayNavigation
+	b = appendProtoVarint(b, 7, 420)    // screenDensity
+	b = appendProtoVarint(b, 8, 196610) // glEsVersion 3.2
+	for _, lib := range []string{
+		"android.ext.adservices", "android.ext.shared",
+		"android.hidl.base-V1.0-java", "android.hidl.manager-V1.0-java",
+		"android.net.ipsec.ike", "android.telephony.satellite",
+		"android.test.base", "android.test.mock", "android.test.runner",
+		"androidx.window.extensions", "androidx.window.sidecar",
+		"com.android.future.usb.accessory", "com.android.location.provider",
+		"com.android.media.remotedisplay", "com.android.mediadrm.signer",
+		"com.android.nfc_extras", "com.google.android.gms",
+		"com.google.android.camera.experimental2023",
+		"com.google.android.camera.experimental2024",
+		"com.google.android.camera.extensions",
+		"com.google.pixel.camera.connectivity",
+		"com.google.pixel.camera.connectivity.impl",
+		"com.google.pixel.camera.services.cameraidremapper",
+		"com.google.pixel.camera.services.cameraidremapper.impl",
+		"com.google.pixel.camera.services.lyricconfigprovider",
+		"com.google.pixel.camera.services.lyricconfigprovider.impl",
+		"google-ril", "javax.obex", "org.apache.http.legacy",
+	} {
 		b = appendProtoString(b, 9, lib)
 	}
 	for _, feat := range []string{
-		"android.hardware.touchscreen", "android.hardware.touchscreen.multitouch", "android.hardware.camera",
-		"android.hardware.camera.autofocus", "android.hardware.camera.front", "android.hardware.camera.flash",
-		"android.hardware.wifi", "android.hardware.bluetooth", "android.hardware.bluetooth_le",
-		"android.hardware.location", "android.hardware.location.gps", "android.hardware.nfc",
-		"android.hardware.fingerprint", "android.hardware.telephony", "android.hardware.opengles.aep",
-		"com.google.android.feature.GOOGLE_BUILD", "com.google.android.feature.PIXEL_EXPERIENCE",
-		"com.google.android.feature.PIXEL_2024_EXPERIENCE",
+		"android.hardware.audio.low_latency", "android.hardware.audio.output", "android.hardware.audio.pro",
+		"android.hardware.bluetooth", "android.hardware.bluetooth_le",
+		"android.hardware.camera", "android.hardware.camera.any", "android.hardware.camera.autofocus",
+		"android.hardware.camera.capability.manual_post_processing", "android.hardware.camera.capability.manual_sensor",
+		"android.hardware.camera.capability.raw", "android.hardware.camera.concurrent",
+		"android.hardware.camera.flash", "android.hardware.camera.front", "android.hardware.camera.level.full",
+		"android.hardware.context_hub", "android.hardware.faketouch", "android.hardware.fingerprint",
+		"android.hardware.hardware_keystore", "android.hardware.keystore.app_attest_key",
+		"android.hardware.location", "android.hardware.location.gps", "android.hardware.location.network",
+		"android.hardware.microphone",
+		"android.hardware.nfc", "android.hardware.nfc.any", "android.hardware.nfc.ese",
+		"android.hardware.nfc.hce", "android.hardware.nfc.hcef",
+		"android.hardware.opengles.aep", "android.hardware.ram.normal",
+		"android.hardware.screen.landscape", "android.hardware.screen.portrait",
+		"android.hardware.security.model.compatible",
+		"android.hardware.sensor.accelerometer", "android.hardware.sensor.barometer",
+		"android.hardware.sensor.compass", "android.hardware.sensor.gyroscope",
+		"android.hardware.sensor.hifi_sensors", "android.hardware.sensor.light",
+		"android.hardware.sensor.proximity", "android.hardware.sensor.stepcounter",
+		"android.hardware.sensor.stepdetector", "android.hardware.strongbox_keystore",
+		"android.hardware.telephony", "android.hardware.telephony.calling",
+		"android.hardware.telephony.data", "android.hardware.telephony.euicc",
+		"android.hardware.telephony.gsm", "android.hardware.telephony.ims",
+		"android.hardware.telephony.messaging", "android.hardware.telephony.radio.access",
+		"android.hardware.telephony.subscription",
+		"android.hardware.touchscreen", "android.hardware.touchscreen.multitouch",
+		"android.hardware.touchscreen.multitouch.distinct", "android.hardware.touchscreen.multitouch.jazzhand",
+		"android.hardware.usb.accessory", "android.hardware.usb.host",
+		"android.hardware.vulkan.compute", "android.hardware.vulkan.level", "android.hardware.vulkan.version",
+		"android.hardware.wifi", "android.hardware.wifi.aware", "android.hardware.wifi.direct",
+		"android.hardware.wifi.passpoint", "android.hardware.wifi.rtt",
+		"android.software.activities_on_secondary_displays", "android.software.app_enumeration",
+		"android.software.app_widgets", "android.software.autofill", "android.software.backup",
+		"android.software.cant_save_state", "android.software.companion_device_setup",
+		"android.software.controls", "android.software.credentials", "android.software.cts",
+		"android.software.device_admin", "android.software.device_id_attestation",
+		"android.software.erofs", "android.software.file_based_encryption",
+		"android.software.freeform_window_management", "android.software.home_screen",
+		"android.software.incremental_delivery", "android.software.input_methods",
+		"android.software.ipsec_tunnels", "android.software.live_wallpaper",
+		"android.software.managed_users", "android.software.midi",
+		"android.software.opengles.deqp.level", "android.software.picture_in_picture",
+		"android.software.print", "android.software.secure_lock_screen",
+		"android.software.securely_removes_users", "android.software.telecom",
+		"android.software.verified_boot", "android.software.virtualization_framework",
+		"android.software.voice_recognizers", "android.software.vulkan.deqp.level",
+		"android.software.webview", "android.software.window_magnification",
+		"com.google.android.feature.AER_OPTIMIZED",
+		"com.google.android.feature.GOOGLE_BUILD", "com.google.android.feature.GOOGLE_EXPERIENCE",
+		"com.google.android.feature.PIXEL_EXPERIENCE",
+		"com.google.android.feature.PIXEL_2017_EXPERIENCE", "com.google.android.feature.PIXEL_2018_EXPERIENCE",
+		"com.google.android.feature.PIXEL_2019_EXPERIENCE", "com.google.android.feature.PIXEL_2019_MIDYEAR_EXPERIENCE",
+		"com.google.android.feature.PIXEL_2020_EXPERIENCE", "com.google.android.feature.PIXEL_2020_MIDYEAR_EXPERIENCE",
+		"com.google.android.feature.PIXEL_2021_EXPERIENCE", "com.google.android.feature.PIXEL_2021_MIDYEAR_EXPERIENCE",
+		"com.google.android.feature.PIXEL_2022_EXPERIENCE", "com.google.android.feature.PIXEL_2022_MIDYEAR_EXPERIENCE",
+		"com.google.android.feature.PIXEL_2023_EXPERIENCE", "com.google.android.feature.PIXEL_2023_MIDYEAR_EXPERIENCE",
+		"com.google.android.feature.PIXEL_2024_EXPERIENCE", "com.google.android.feature.PIXEL_2024_MIDYEAR_EXPERIENCE",
+		"com.google.android.feature.PIXEL_2025_EXPERIENCE",
 	} {
 		b = appendProtoString(b, 10, feat)
 	}
@@ -850,9 +933,118 @@ func encodeGPlayDeviceConfig(abis []string, locale string) []byte {
 	b = appendProtoString(b, 14, locale)
 	b = appendProtoString(b, 14, "en")
 	b = appendProtoString(b, 14, "en_US")
-	b = appendProtoString(b, 15, "GL_OES_EGL_image")
+	for _, ext := range []string{
+		"GL_ANDROID_extension_pack_es31a",
+		"GL_ARM_mali_program_binary",
+		"GL_ARM_mali_shader_binary",
+		"GL_ARM_rgba8",
+		"GL_ARM_shader_framebuffer_fetch",
+		"GL_ARM_shader_framebuffer_fetch_depth_stencil",
+		"GL_EXT_EGL_image_array",
+		"GL_EXT_EGL_image_external_wrap_modes",
+		"GL_EXT_YUV_target",
+		"GL_EXT_blend_minmax",
+		"GL_EXT_buffer_storage",
+		"GL_EXT_clip_control",
+		"GL_EXT_color_buffer_float",
+		"GL_EXT_color_buffer_half_float",
+		"GL_EXT_copy_image",
+		"GL_EXT_debug_marker",
+		"GL_EXT_discard_framebuffer",
+		"GL_EXT_disjoint_timer_query",
+		"GL_EXT_draw_buffers_indexed",
+		"GL_EXT_draw_elements_base_vertex",
+		"GL_EXT_float_blend",
+		"GL_EXT_geometry_shader",
+		"GL_EXT_gpu_shader5",
+		"GL_EXT_multisampled_render_to_texture",
+		"GL_EXT_multisampled_render_to_texture2",
+		"GL_EXT_primitive_bounding_box",
+		"GL_EXT_protected_textures",
+		"GL_EXT_read_format_bgra",
+		"GL_EXT_robustness",
+		"GL_EXT_sRGB",
+		"GL_EXT_sRGB_write_control",
+		"GL_EXT_shader_io_blocks",
+		"GL_EXT_shader_non_constant_global_initializers",
+		"GL_EXT_shader_pixel_local_storage",
+		"GL_EXT_shadow_samplers",
+		"GL_EXT_tessellation_shader",
+		"GL_EXT_texture_border_clamp",
+		"GL_EXT_texture_buffer",
+		"GL_EXT_texture_compression_astc_decode_mode",
+		"GL_EXT_texture_compression_bptc",
+		"GL_EXT_texture_compression_rgtc",
+		"GL_EXT_texture_compression_s3tc",
+		"GL_EXT_texture_compression_s3tc_srgb",
+		"GL_EXT_texture_cube_map_array",
+		"GL_EXT_texture_filter_anisotropic",
+		"GL_EXT_texture_format_BGRA8888",
+		"GL_EXT_texture_rg",
+		"GL_EXT_texture_sRGB_R8",
+		"GL_EXT_texture_sRGB_RG8",
+		"GL_EXT_texture_sRGB_decode",
+		"GL_EXT_texture_storage",
+		"GL_EXT_texture_type_2_10_10_10_REV",
+		"GL_KHR_blend_equation_advanced",
+		"GL_KHR_blend_equation_advanced_coherent",
+		"GL_KHR_debug",
+		"GL_KHR_robust_buffer_access_behavior",
+		"GL_KHR_robustness",
+		"GL_KHR_texture_compression_astc_hdr",
+		"GL_KHR_texture_compression_astc_ldr",
+		"GL_KHR_texture_compression_astc_sliced_3d",
+		"GL_OES_EGL_image",
+		"GL_OES_EGL_image_external",
+		"GL_OES_EGL_image_external_essl3",
+		"GL_OES_EGL_sync",
+		"GL_OES_compressed_ETC1_RGB8_texture",
+		"GL_OES_compressed_paletted_texture",
+		"GL_OES_copy_image",
+		"GL_OES_depth24",
+		"GL_OES_depth_texture",
+		"GL_OES_depth_texture_cube_map",
+		"GL_OES_draw_buffers_indexed",
+		"GL_OES_draw_elements_base_vertex",
+		"GL_OES_element_index_uint",
+		"GL_OES_fbo_render_mipmap",
+		"GL_OES_geometry_shader",
+		"GL_OES_get_program_binary",
+		"GL_OES_gpu_shader5",
+		"GL_OES_mapbuffer",
+		"GL_OES_packed_depth_stencil",
+		"GL_OES_primitive_bounding_box",
+		"GL_OES_required_internalformat",
+		"GL_OES_rgb8_rgba8",
+		"GL_OES_sample_shading",
+		"GL_OES_sample_variables",
+		"GL_OES_shader_image_atomic",
+		"GL_OES_shader_io_blocks",
+		"GL_OES_shader_multisample_interpolation",
+		"GL_OES_standard_derivatives",
+		"GL_OES_surfaceless_context",
+		"GL_OES_tessellation_shader",
+		"GL_OES_texture_3D",
+		"GL_OES_texture_border_clamp",
+		"GL_OES_texture_buffer",
+		"GL_OES_texture_compression_astc",
+		"GL_OES_texture_cube_map_array",
+		"GL_OES_texture_float",
+		"GL_OES_texture_float_linear",
+		"GL_OES_texture_half_float",
+		"GL_OES_texture_half_float_linear",
+		"GL_OES_texture_npot",
+		"GL_OES_texture_stencil8",
+		"GL_OES_texture_storage_multisample_2d_array",
+		"GL_OES_vertex_array_object",
+		"GL_OES_vertex_half_float",
+	} {
+		b = appendProtoString(b, 15, ext)
+	}
+	b = appendProtoVarint(b, 16, 0)   // deviceClass
 	b = appendProtoVarint(b, 17, 100) // maxApkDownloadSizeMb
-	b = appendProtoVarint(b, 18, 411) // smallestScreenWidthDP
+	b = appendProtoVarint(b, 18, 411) // smallestScreenWidthDp
+	b = appendProtoVarint(b, 19, 0)   // lowRamDevice
 	b = appendProtoVarint(b, 20, 8354971648)
 	b = appendProtoVarint(b, 21, 8)
 	return b
