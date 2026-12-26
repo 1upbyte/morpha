@@ -1,0 +1,244 @@
+name: "Server: Auto-Update Morphe & Publish Image"
+
+on:
+  schedule:
+    - cron: "17 6 * * *"
+  push:
+    branches:
+      - main
+    paths:
+      - "morpha-server/**"
+      - ".github/workflows/server-update-and-publish.yml"
+  workflow_dispatch:
+    inputs:
+      force_publish:
+        description: "Build, test, and publish Docker image even if MORPHE_VERSION is already up to date"
+        type: boolean
+        default: false
+      morphe_version:
+        description: "Optional Morphe Desktop version override (e.g. 2.8.0); leave blank for latest"
+        type: string
+        default: ""
+
+concurrency:
+  group: morpha-server-release
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  packages: write
+  issues: write
+
+jobs:
+  update-test-publish:
+    name: Update, Test & Publish morpha-server
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check upstream Morphe Desktop release
+        id: check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_VERSION: ${{ inputs.morphe_version }}
+          FORCE_PUBLISH: ${{ inputs.force_publish }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib, json, os, re, urllib.request
+
+          dockerfile = "morpha-server/Dockerfile"
+          with open(dockerfile, "r", encoding="utf-8") as f:
+              content = f.read()
+
+          ver_m = re.search(r"^ARG MORPHE_VERSION=([^\s]+)$", content, re.M)
+          sha_m = re.search(r"^ARG MORPHE_SHA256=([0-9a-fA-F]{64})$", content, re.M)
+          if not ver_m or not sha_m:
+              raise SystemExit("Could not find MORPHE_VERSION / MORPHE_SHA256 in morpha-server/Dockerfile")
+          current_ver = ver_m.group(1)
+
+          event = os.environ.get("GITHUB_EVENT_NAME", "")
+          override = os.environ.get("INPUT_VERSION", "").strip().lstrip("v")
+          force_publish = os.environ.get("FORCE_PUBLISH", "false").lower() == "true"
+
+          def semver_key(v: str):
+              return tuple(int(p) for p in re.findall(r"\d+", v))
+
+          updated = False
+          target_ver = current_ver
+
+          if event in ("schedule", "workflow_dispatch"):
+              headers = {"User-Agent": "morpha-auto-updater", "Accept": "application/vnd.github+json"}
+              tok = os.environ.get("GH_TOKEN", "")
+              if tok:
+                  headers["Authorization"] = f"Bearer {tok}"
+
+              if override:
+                  latest_ver = override
+              else:
+                  req = urllib.request.Request(
+                      "https://api.github.com/repos/MorpheApp/morphe-desktop/releases/latest",
+                      headers=headers,
+                  )
+                  with urllib.request.urlopen(req, timeout=30) as resp:
+                      rel = json.loads(resp.read().decode("utf-8"))
+                  latest_ver = rel["tag_name"].lstrip("v")
+
+              should_bump = (override and latest_ver != current_ver) or (
+                  not override and semver_key(latest_ver) > semver_key(current_ver)
+              )
+              if should_bump:
+                  jar_url = f"https://github.com/MorpheApp/morphe-desktop/releases/download/v{latest_ver}/morphe-desktop-{latest_ver}-all.jar"
+                  print(f"Updating MORPHE_VERSION: {current_ver} -> {latest_ver}")
+                  h = hashlib.sha256()
+                  req = urllib.request.Request(jar_url, headers={"User-Agent": "morpha-auto-updater"})
+                  with urllib.request.urlopen(req, timeout=180) as resp:
+                      while True:
+                          chunk = resp.read(1 << 20)
+                          if not chunk:
+                              break
+                          h.update(chunk)
+                  new_sha = h.hexdigest()
+                  new_content = re.sub(
+                      r"^ARG MORPHE_VERSION=[^\s]+$",
+                      f"ARG MORPHE_VERSION={latest_ver}",
+                      content,
+                      count=1,
+                      flags=re.M,
+                  )
+                  new_content = re.sub(
+                      r"^ARG MORPHE_SHA256=[0-9a-fA-F]{64}$",
+                      f"ARG MORPHE_SHA256={new_sha}",
+                      new_content,
+                      count=1,
+                      flags=re.M,
+                  )
+                  with open(dockerfile, "w", encoding="utf-8") as f:
+                      f.write(new_content)
+                  updated = True
+                  target_ver = latest_ver
+                  print(f"Updated Dockerfile: MORPHE_VERSION={latest_ver} MORPHE_SHA256={new_sha}")
+              else:
+                  print(f"Morphe Desktop is already up to date (current={current_ver}, latest={latest_ver})")
+
+          should_run = (event == "push") or updated or force_publish
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"updated={'true' if updated else 'false'}\n")
+              out.write(f"should_run={'true' if should_run else 'false'}\n")
+              out.write(f"current_version={current_ver}\n")
+              out.write(f"target_version={target_ver}\n")
+          PY
+
+      - name: Setup Go
+        if: steps.check.outputs.should_run == 'true'
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: morpha-server/go.mod
+          cache-dependency-path: morpha-server/go.sum
+
+      - name: Run Go unit tests and vet
+        if: steps.check.outputs.should_run == 'true'
+        working-directory: morpha-server
+        run: |
+          go test -race ./...
+          go vet ./...
+
+      - name: Run container NSjail & Morphe CLI integration tests
+        if: steps.check.outputs.should_run == 'true'
+        run: bash morpha-server/test/run-integration.sh
+
+      - name: Commit & push Morphe Desktop bump to main
+        if: steps.check.outputs.updated == 'true'
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add morpha-server/Dockerfile
+          git commit -m "chore(server): update Morphe Desktop to v${{ steps.check.outputs.target_version }} [skip ci]"
+          git pull --rebase origin main
+          git push origin HEAD:main
+
+      - name: Compute image metadata
+        if: steps.check.outputs.should_run == 'true'
+        id: meta
+        run: |
+          OWNER_LOWER="$(printf '%s' "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')"
+          REPO_NAME="${{ github.event.repository.name }}"
+          IMAGE="ghcr.io/${OWNER_LOWER}/${REPO_NAME}-server"
+          if [ "${REPO_NAME}" = "morpha" ]; then
+            IMAGE="ghcr.io/${OWNER_LOWER}/morpha-server"
+          fi
+          SHORT_SHA="$(git rev-parse --short=12 HEAD)"
+          echo "image=${IMAGE}" >> "$GITHUB_OUTPUT"
+          echo "short_sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up QEMU (if multi-arch)
+        if: steps.check.outputs.should_run == 'true' && contains(vars.SERVER_PLATFORMS || 'linux/amd64', 'arm64')
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        if: steps.check.outputs.should_run == 'true'
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        if: steps.check.outputs.should_run == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push morpha-server image to GHCR
+        if: steps.check.outputs.should_run == 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: morpha-server
+          file: morpha-server/Dockerfile
+          target: production
+          platforms: ${{ vars.SERVER_PLATFORMS || 'linux/amd64' }}
+          push: true
+          tags: |
+            ${{ steps.meta.outputs.image }}:latest
+            ${{ steps.meta.outputs.image }}:morphe-${{ steps.check.outputs.target_version }}
+            ${{ steps.meta.outputs.image }}:sha-${{ steps.meta.outputs.short_sha }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.description=Morpha remote patching backend (Morphe Desktop ${{ steps.check.outputs.target_version }})
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Open issue if scheduled Morphe Desktop update failed
+        if: failure() && steps.check.outputs.updated == 'true'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const ver = '${{ steps.check.outputs.target_version }}';
+            const title = `Auto-update failed: Morphe Desktop v${ver}`;
+            const body = [
+              `Automatic update of \`morpha-server/Dockerfile\` to **Morphe Desktop v${ver}** failed validation.`,
+              '',
+              `- Workflow run: ${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`,
+              '- No commit was pushed and no container image was published.',
+            ].join('\n');
+            const issues = await github.rest.issues.listForRepo({
+              ...context.repo,
+              state: 'open',
+              per_page: 50,
+            });
+            const existing = issues.data.find((i) => i.title === title);
+            if (existing) {
+              await github.rest.issues.createComment({
+                ...context.repo,
+                issue_number: existing.number,
+                body,
+              });
+            } else {
+              await github.rest.issues.create({
+                ...context.repo,
+                title,
+                body,
+              });
+            }

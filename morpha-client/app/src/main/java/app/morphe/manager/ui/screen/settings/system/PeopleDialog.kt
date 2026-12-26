@@ -70,7 +70,7 @@ import app.morphe.manager.domain.repository.PeopleRepository.Person
 import app.morphe.manager.ui.screen.shared.*
 import app.morphe.manager.ui.viewmodel.AboutViewModel
 import app.morphe.manager.util.GITHUB_HOST
-import app.morphe.manager.util.MANAGER_REPO_URL
+import app.morphe.manager.util.UPSTREAM_MANAGER_REPO_URL
 import app.morphe.manager.util.MORPHE_GITHUB_ORG
 import app.morphe.manager.util.rememberAvatarBitmap
 import com.composables.icons.materialsymbols.MaterialSymbols
@@ -125,7 +125,7 @@ private data class Project(
 private val currentProject = Project(
     name = "Morphe",
     organization = MORPHE_GITHUB_ORG,
-    url = "$MANAGER_REPO_URL/graphs/contributors",
+    url = "$UPSTREAM_MANAGER_REPO_URL/graphs/contributors",
     ownPicture = true
 )
 

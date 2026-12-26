@@ -171,6 +171,25 @@ android {
         buildConfigField("String", "EMBEDDED_JVM_ID", "\"$embeddedJvmId\"")
         buildConfigField("String", "EMBEDDED_JVM_LAUNCHER_LIBRARY", "\"$embeddedJvmLauncherLibrary\"")
 
+        val morphaRepo = (
+            providers.gradleProperty("morphaRepo").orNull
+                ?: System.getenv("MORPHA_REPO")
+                ?: "1upbyte/morpha"
+            ).trim().ifEmpty { "1upbyte/morpha" }
+        val morphaReleaseJsonPath = (
+            providers.gradleProperty("morphaReleaseJsonPath").orNull
+                ?: System.getenv("MORPHA_RELEASE_JSON_PATH")
+                ?: "morpha-client/app-release.json"
+            ).trim().trimStart('/').ifEmpty { "morpha-client/app-release.json" }
+        val morphaChangelogPath = (
+            providers.gradleProperty("morphaChangelogPath").orNull
+                ?: System.getenv("MORPHA_CHANGELOG_PATH")
+                ?: "morpha-client/CHANGELOG.md"
+            ).trim().trimStart('/').ifEmpty { "morpha-client/CHANGELOG.md" }
+        buildConfigField("String", "MANAGER_REPO", "\"${morphaRepo.replace("\"", "\\\"")}\"")
+        buildConfigField("String", "MANAGER_RELEASE_JSON_PATH", "\"${morphaReleaseJsonPath.replace("\"", "\\\"")}\"")
+        buildConfigField("String", "MANAGER_CHANGELOG_PATH", "\"${morphaChangelogPath.replace("\"", "\\\"")}\"")
+
         vectorDrawables.useSupportLibrary = true
     }
 

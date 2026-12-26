@@ -1,0 +1,14 @@
+# Local scratch/build directories
+android-home/
+avd/
+gradle-home/
+tmp/
+.DS_Store
+
+# Signing keys and secrets
+*.jks
+*.p12
+*.bks
+*.keystore
+secrets/
+.env

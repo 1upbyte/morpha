@@ -41,7 +41,8 @@ const val DEFAULT_BUNDLE_FILE = "patches-bundle.json"
 
 const val MORPHE_GITHUB_ORG = "MorpheApp"
 const val MORPHE_GITHUB_URL = "https://$GITHUB_HOST/$MORPHE_GITHUB_ORG"
-const val MANAGER_REPO_URL = "$MORPHE_GITHUB_URL/morphe-manager"
+const val UPSTREAM_MANAGER_REPO_URL = "$MORPHE_GITHUB_URL/morphe-manager"
+const val MANAGER_REPO_URL = "https://$GITHUB_HOST/${BuildConfig.MANAGER_REPO}"
 const val SOURCE_REPO_URL = "$MORPHE_GITHUB_URL/morphe-patches"
 
 const val SOURCE_NAME = "Morphe Patches"
@@ -49,13 +50,16 @@ const val SOURCE_NAME = "Morphe Patches"
 /** Key the releases of [SOURCE_REPO_URL] are signed with, see PatchBundleSignature. */
 const val SOURCE_SIGNING_KEY = "g8Ys9leTu2yeixojeR35HrNkK6eOSLpA6nNIizRutqI="
 
-private const val MANAGER_RAW_URL = "https://$GITHUB_RAW_HOST/$MORPHE_GITHUB_ORG/morphe-manager/refs/heads"
+private const val MANAGER_RAW_URL = "https://$GITHUB_RAW_HOST/${BuildConfig.MANAGER_REPO}/refs/heads"
 
 /** Raw GitHub URL for the stable manager release JSON (main branch). */
-const val MANAGER_RELEASE_JSON_URL = "$MANAGER_RAW_URL/main/app-release.json"
+const val MANAGER_RELEASE_JSON_URL = "$MANAGER_RAW_URL/$BRANCH_STABLE/${BuildConfig.MANAGER_RELEASE_JSON_PATH}"
 
 /** Raw GitHub URL for the pre-release manager release JSON (dev branch). */
-const val MANAGER_PRERELEASE_JSON_URL = "$MANAGER_RAW_URL/dev/app-release.json"
+const val MANAGER_PRERELEASE_JSON_URL = "$MANAGER_RAW_URL/$BRANCH_DEV/${BuildConfig.MANAGER_RELEASE_JSON_PATH}"
+
+/** Repository-relative path to the manager changelog file. */
+const val MANAGER_CHANGELOG_PATH = BuildConfig.MANAGER_CHANGELOG_PATH
 
 /**
  * Controls whether manager updates are fetched directly from JSON files in the repository instead

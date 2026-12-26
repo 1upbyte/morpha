@@ -333,16 +333,6 @@ class ReleaseAPI(
         }.toManagerAsset("JSON ($branch)")
     }
 
-    /**
-     * Fetches the same manager metadata through the Morphe API, which redirects to wherever the
-     * release file is hosted. Kept apart from GitHub, so updates still arrive when GitHub cannot
-     * be reached or no longer hosts the manager.
-     */
-    private suspend fun getManagerFromApi(branch: String): APIResponse<ReleaseAsset> {
-        val route = if (branch == BRANCH_DEV) "manager/prerelease" else "manager"
-        return apiRequest<ManagerReleaseInfo>(route).toManagerAsset("API ($branch)")
-    }
-
     private fun APIResponse<ManagerReleaseInfo>.toManagerAsset(source: String): APIResponse<ReleaseAsset> =
         when (this) {
             is APIResponse.Success -> runCatching {
@@ -381,10 +371,7 @@ class ReleaseAPI(
 
         val candidate = if (USE_MANAGER_DIRECT_JSON) {
             getManagerFromJson(branch).fallbackTo {
-                Log.w(LOG_TAG, "Manager JSON unavailable, falling back to Morphe API")
-                getManagerFromApi(branch)
-            }.fallbackTo {
-                Log.w(LOG_TAG, "Manager JSON unavailable through Morphe API, falling back to GitHub API")
+                Log.w(LOG_TAG, "Manager JSON unavailable, falling back to GitHub API")
                 getManagerFromGitHub()
             }
         } else {
@@ -494,7 +481,7 @@ class ReleaseAPI(
     /** Fetches and parses the manager's CHANGELOG.md from the appropriate branch. */
     suspend fun fetchManagerChangelog(forDevBranch: Boolean = isDevBuild): List<ChangelogEntry> {
         val branch = if (forDevBranch) BRANCH_DEV else BRANCH_STABLE
-        return fetchChangelogFromRepo(managerConfig, branch, CHANGELOG_FILE)
+        return fetchChangelogFromRepo(managerConfig, branch, MANAGER_CHANGELOG_PATH)
     }
 
     /** Fetches and parses CHANGELOG.md from the first-party patches repository. */

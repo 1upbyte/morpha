@@ -1,0 +1,356 @@
+name: "Client: Auto-Update Patcher & Release APK"
+
+on:
+  schedule:
+    - cron: "47 6 * * *"
+  workflow_dispatch:
+    inputs:
+      force_release:
+        description: "Build, sign, and publish a GitHub Release APK even if morphe-patcher has not changed"
+        type: boolean
+        default: false
+      release_version:
+        description: "Optional version override (e.g. 2.12.1); leave blank to auto-select"
+        type: string
+        default: ""
+
+concurrency:
+  group: morpha-client-release
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+  packages: read
+
+jobs:
+  update-and-release:
+    name: Update, Test & Release morpha-client APK
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check upstream Morphe patcher & ARSCLib versions
+        id: check
+        env:
+          FORCE_RELEASE: ${{ inputs.force_release }}
+          RELEASE_VERSION: ${{ inputs.release_version }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, re, subprocess, urllib.request
+
+          local_toml_path = "morpha-client/gradle/libs.versions.toml"
+          gradle_props_path = "morpha-client/app/gradle.properties"
+          upstream_url = "https://raw.githubusercontent.com/MorpheApp/morphe-manager/refs/heads/main/gradle/libs.versions.toml"
+
+          with open(local_toml_path, "r", encoding="utf-8") as f:
+              local_toml = f.read()
+          with open(gradle_props_path, "r", encoding="utf-8") as f:
+              props = f.read()
+
+          def get_toml_ver(text: str, key: str) -> str:
+              m = re.search(rf'^{re.escape(key)}\s*=\s*"([^"]+)"', text, re.M)
+              if not m:
+                  raise SystemExit(f"Missing key {key} in libs.versions.toml")
+              return m.group(1)
+
+          cur_patcher = get_toml_ver(local_toml, "morphe-patcher")
+          cur_arsclib = get_toml_ver(local_toml, "arsclib")
+
+          req = urllib.request.Request(upstream_url, headers={"User-Agent": "morpha-auto-updater"})
+          with urllib.request.urlopen(req, timeout=30) as resp:
+              up_toml = resp.read().decode("utf-8")
+          up_patcher = get_toml_ver(up_toml, "morphe-patcher")
+          up_arsclib = get_toml_ver(up_toml, "arsclib")
+
+          def semver_key(v: str):
+              return tuple(int(p) for p in re.findall(r"\d+", v))
+
+          patcher_newer = semver_key(up_patcher) > semver_key(cur_patcher)
+          arsclib_changed = (up_arsclib != cur_arsclib) and (
+              patcher_newer or semver_key(up_patcher) == semver_key(cur_patcher)
+          )
+          updated = patcher_newer or arsclib_changed
+
+          if updated:
+              new_toml = re.sub(
+                  r'^morphe-patcher\s*=\s*"[^"]+"',
+                  f'morphe-patcher = "{up_patcher}"',
+                  local_toml,
+                  count=1,
+                  flags=re.M,
+              )
+              new_toml = re.sub(
+                  r'^arsclib\s*=\s*"[^"]+"',
+                  f'arsclib = "{up_arsclib}"',
+                  new_toml,
+                  count=1,
+                  flags=re.M,
+              )
+              with open(local_toml_path, "w", encoding="utf-8") as f:
+                  f.write(new_toml)
+              print(f"Updated libs.versions.toml: morphe-patcher {cur_patcher}->{up_patcher}, arsclib {cur_arsclib}->{up_arsclib}")
+          else:
+              print(f"Up to date: morphe-patcher={cur_patcher} (upstream {up_patcher}), arsclib={cur_arsclib}")
+
+          cur_app_m = re.search(r"^version\s*=\s*([^\s]+)$", props, re.M)
+          if not cur_app_m:
+              raise SystemExit("Missing version in morpha-client/app/gradle.properties")
+          cur_app_ver = cur_app_m.group(1)
+
+          existing_tags = set(
+              subprocess.check_output(["git", "tag", "--list"], text=True).splitlines()
+          )
+
+          def bump_patch(v: str) -> str:
+              m = re.match(r"^(\d+)\.(\d+)\.(\d+)(.*)$", v)
+              if not m:
+                  return v + ".1"
+              return f"{m.group(1)}.{m.group(2)}.{int(m.group(3)) + 1}"
+
+          override_ver = os.environ.get("RELEASE_VERSION", "").strip().lstrip("v")
+          force_release = os.environ.get("FORCE_RELEASE", "false").lower() == "true"
+
+          if override_ver:
+              next_ver = override_ver
+          elif not updated and f"v{cur_app_ver}" not in existing_tags:
+              next_ver = cur_app_ver
+          else:
+              next_ver = bump_patch(cur_app_ver)
+              while f"v{next_ver}" in existing_tags:
+                  next_ver = bump_patch(next_ver)
+
+          should_run = updated or force_release
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"updated={'true' if updated else 'false'}\n")
+              out.write(f"should_run={'true' if should_run else 'false'}\n")
+              out.write(f"cur_patcher={cur_patcher}\n")
+              out.write(f"new_patcher={up_patcher if updated else cur_patcher}\n")
+              out.write(f"cur_arsclib={cur_arsclib}\n")
+              out.write(f"new_arsclib={up_arsclib if updated else cur_arsclib}\n")
+              out.write(f"next_version={next_ver}\n")
+          PY
+
+      - name: Verify APK signing secrets are configured
+        if: steps.check.outputs.should_run == 'true'
+        env:
+          HAS_KEYSTORE: ${{ secrets.KEYSTORE_B64 != '' }}
+          HAS_ALIAS: ${{ secrets.KEYSTORE_ENTRY_ALIAS != '' }}
+        run: |
+          if [ "$HAS_KEYSTORE" != "true" ] || [ "$HAS_ALIAS" != "true" ]; then
+            echo "::error::Missing Android signing secrets. Set KEYSTORE_B64, KEYSTORE_PASSWORD, KEYSTORE_ENTRY_ALIAS, and KEYSTORE_ENTRY_PASSWORD in repository secrets."
+            exit 1
+          fi
+
+      - name: Set up Java 17 & 21
+        if: steps.check.outputs.should_run == 'true'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: |
+            17
+            21
+
+      - name: Accept Android SDK licenses
+        if: steps.check.outputs.should_run == 'true'
+        run: |
+          set -o pipefail
+          yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+
+      - name: Setup Gradle
+        if: steps.check.outputs.should_run == 'true'
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-home-cache-cleanup: true
+
+      - name: Decode APK signing keystore
+        if: steps.check.outputs.should_run == 'true'
+        env:
+          KEYSTORE_B64: ${{ secrets.KEYSTORE_B64 }}
+        run: |
+          set -euo pipefail
+          umask 077
+          printf '%s' "$KEYSTORE_B64" | base64 -d > morpha-client/app/keystore.jks
+
+      - name: Bump version in gradle.properties
+        if: steps.check.outputs.should_run == 'true'
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import re
+          path = "morpha-client/app/gradle.properties"
+          with open(path, "r", encoding="utf-8") as f:
+              txt = f.read()
+          new_txt = re.sub(r"^version\s*=\s*[^\s]+$", "version = ${{ steps.check.outputs.next_version }}", txt, count=1, flags=re.M)
+          with open(path, "w", encoding="utf-8") as f:
+              f.write(new_txt)
+          PY
+
+      - name: Run unit tests and assemble signed release APK
+        id: gradle_build
+        if: steps.check.outputs.should_run == 'true'
+        continue-on-error: ${{ steps.check.outputs.updated == 'true' }}
+        working-directory: morpha-client
+        env:
+          MORPHA_REPO: ${{ github.repository }}
+          GITHUB_ACTOR: ${{ github.actor }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEYSTORE_ENTRY_ALIAS: ${{ secrets.KEYSTORE_ENTRY_ALIAS }}
+          KEYSTORE_ENTRY_PASSWORD: ${{ secrets.KEYSTORE_ENTRY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          chmod +x gradlew
+          ./gradlew --no-daemon :app:testDebugUnitTest :app:assembleRelease
+
+      - name: Remove temporary keystore from workspace
+        if: always()
+        run: rm -f morpha-client/app/keystore.jks
+
+      - name: Open PR when upstream morphe-patcher update breaks build
+        if: steps.gradle_build.outcome == 'failure' && steps.check.outputs.updated == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          BRANCH="auto/morphe-patcher-${{ steps.check.outputs.new_patcher }}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -b "$BRANCH"
+          git add morpha-client/gradle/libs.versions.toml
+          git commit -m "chore(client): attempt morphe-patcher ${{ steps.check.outputs.new_patcher }} update"
+          git push --force origin "HEAD:${BRANCH}"
+          TITLE="Breaking update: morphe-patcher ${{ steps.check.outputs.new_patcher }}"
+          BODY="Upstream \`MorpheApp/morphe-manager\` bumped \`morphe-patcher\` (${{ steps.check.outputs.cur_patcher }} → ${{ steps.check.outputs.new_patcher }}) / \`arsclib\` (${{ steps.check.outputs.cur_arsclib }} → ${{ steps.check.outputs.new_arsclib }}), and \`morpha-client\` failed to build or pass unit tests.
+
+          - Failed run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          - No release was published and \`main\` was not modified."
+          if gh pr list --head "$BRANCH" --state open --json number --jq '.[0].number' | grep -qE '^[0-9]+$'; then
+            PR_NUM=$(gh pr list --head "$BRANCH" --state open --json number --jq '.[0].number')
+            gh pr comment "$PR_NUM" --body "$BODY"
+          else
+            gh pr create --base main --head "$BRANCH" --title "$TITLE" --body "$BODY"
+          fi
+          exit 1
+
+      - name: Verify signed APK & update app-release.json
+        id: package
+        if: steps.gradle_build.outcome == 'success'
+        run: |
+          set -euo pipefail
+          VER="${{ steps.check.outputs.next_version }}"
+          APK_DIR="morpha-client/app/build/outputs/apk/release"
+          APK="$(find "$APK_DIR" -maxdepth 1 -name '*-release.apk' | head -n 1)"
+          if [ -z "$APK" ] || [ ! -f "$APK" ]; then
+            echo "::error::Release APK not found in $APK_DIR"
+            ls -la "$APK_DIR" || true
+            exit 1
+          fi
+          TARGET_APK="${APK_DIR}/morpha-client-${VER}-release.apk"
+          if [ "$APK" != "$TARGET_APK" ]; then
+            mv "$APK" "$TARGET_APK"
+          fi
+
+          APKSIGNER="$(find "${ANDROID_HOME}/build-tools" -name apksigner | sort -V | tail -n 1)"
+          "$APKSIGNER" verify --print-certs "$TARGET_APK" | tee /tmp/apksigner-verify.txt
+          if grep -qi "Android Debug" /tmp/apksigner-verify.txt; then
+            echo "::error::Release APK was signed with a debug key!"
+            exit 1
+          fi
+
+          (cd "$APK_DIR" && sha256sum "$(basename "$TARGET_APK")" > "$(basename "$TARGET_APK").sha256")
+          echo "apk_path=${TARGET_APK}" >> "$GITHUB_OUTPUT"
+          echo "sha_path=${TARGET_APK}.sha256" >> "$GITHUB_OUTPUT"
+
+          python3 - <<'PY'
+          import datetime, json, os, subprocess
+
+          ver = "${{ steps.check.outputs.next_version }}"
+          repo = "${{ github.repository }}"
+          updated = "${{ steps.check.outputs.updated }}" == "true"
+          cur_p = "${{ steps.check.outputs.cur_patcher }}"
+          new_p = "${{ steps.check.outputs.new_patcher }}"
+          cur_a = "${{ steps.check.outputs.cur_arsclib }}"
+          new_a = "${{ steps.check.outputs.new_arsclib }}"
+
+          lines = [f"## Morpha v{ver}", ""]
+          if updated:
+              lines.append(f"- Updated `morphe-patcher`: `{cur_p}` -> `{new_p}`")
+              if cur_a != new_a:
+                  lines.append(f"- Updated `arsclib`: `{cur_a}` -> `{new_a}`")
+          try:
+              last_tag = subprocess.check_output(
+                  ["git", "describe", "--tags", "--abbrev=0"],
+                  stderr=subprocess.DEVNULL,
+                  text=True,
+              ).strip()
+              commits = subprocess.check_output(
+                  ["git", "log", f"{last_tag}..HEAD", "--no-merges", "--pretty=format:- %s (%h)"],
+                  text=True,
+              ).strip()
+          except subprocess.CalledProcessError:
+              commits = subprocess.check_output(
+                  ["git", "log", "-n", "15", "--no-merges", "--pretty=format:- %s (%h)"],
+                  text=True,
+              ).strip()
+          if commits:
+              lines.append("")
+              lines.append("### Changes")
+              lines.append(commits)
+
+          notes = "\n".join(lines).strip()
+          with open("/tmp/release-notes.md", "w", encoding="utf-8") as f:
+              f.write(notes + "\n")
+
+          release_json = {
+              "created_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S"),
+              "description": notes,
+              "download_url": f"https://github.com/{repo}/releases/download/v{ver}/morpha-client-{ver}-release.apk",
+              "signature_download_url": "",
+              "version": ver,
+          }
+          with open("morpha-client/app-release.json", "w", encoding="utf-8") as f:
+              json.dump(release_json, f, indent=2)
+              f.write("\n")
+          PY
+
+      - name: Commit, tag & publish GitHub Release
+        if: steps.gradle_build.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          VER="${{ steps.check.outputs.next_version }}"
+          TAG="v${VER}"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add morpha-client/gradle/libs.versions.toml morpha-client/app/gradle.properties morpha-client/app-release.json
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(client): release Morpha ${TAG} [skip ci]"
+            git pull --rebase origin main
+            git push origin HEAD:main
+          fi
+
+          if ! git rev-parse "$TAG" >/dev/null 2>&1; then
+            git tag -a "$TAG" -m "Morpha ${TAG}"
+            git push origin "$TAG"
+          fi
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" \
+              "${{ steps.package.outputs.apk_path }}" \
+              "${{ steps.package.outputs.sha_path }}" \
+              --clobber
+          else
+            gh release create "$TAG" \
+              "${{ steps.package.outputs.apk_path }}" \
+              "${{ steps.package.outputs.sha_path }}" \
+              --title "Morpha ${TAG}" \
+              --notes-file /tmp/release-notes.md
+          fi
