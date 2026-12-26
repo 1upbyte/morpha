@@ -148,7 +148,10 @@ jobs:
 
       - name: Run container NSjail & Morphe CLI integration tests
         if: steps.check.outputs.should_run == 'true'
-        run: bash morpha-server/test/run-integration.sh
+        run: |
+          # Ubuntu 24.04 runners restrict unprivileged user namespaces via AppArmor by default.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          bash morpha-server/test/run-integration.sh
 
       - name: Commit & push Morphe Desktop bump to main
         if: steps.check.outputs.updated == 'true'
