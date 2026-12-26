@@ -63,46 +63,51 @@ class RemoteBuildWatchWorker(
 ) : CoroutineWorker(context, params) {
 
     override suspend fun doWork(): Result {
-        val activeJobs = remoteBuildRepository.getPendingDelivery()
-        if (activeJobs.isEmpty()) return Result.success()
+        isRunning = true
+        try {
+            val activeJobs = remoteBuildRepository.getPendingDelivery()
+            if (activeJobs.isEmpty()) return Result.success()
 
-        Log.d(LOG_TAG, "RemoteBuildWatchWorker: watching ${activeJobs.size} active remote build(s)")
-        val deadline = System.currentTimeMillis() + MAX_WATCH_WINDOW_MS
+            Log.d(LOG_TAG, "RemoteBuildWatchWorker: watching ${activeJobs.size} active remote build(s)")
+            val deadline = System.currentTimeMillis() + MAX_WATCH_WINDOW_MS
 
-        while (System.currentTimeMillis() < deadline) {
-            val pending = remoteBuildRepository.getPendingDelivery()
-            if (pending.isEmpty()) return Result.success()
+            while (System.currentTimeMillis() < deadline) {
+                val pending = remoteBuildRepository.getPendingDelivery()
+                if (pending.isEmpty()) return Result.success()
 
-            var retryNeeded = false
-            for (tracked in pending) {
-                try {
-                    val remote = remoteBuildRepository.refreshJob(tracked.jobId)
-                    if (remote.isTerminal) {
-                        handleCompletedJob(tracked, remote)
-                        remoteBuildRepository.markDelivered(remote.id)
-                    }
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: MorphaApiException) {
-                    if (e.statusCode == 404 || e.statusCode == 410) {
-                        remoteBuildRepository.markUnavailable(tracked.jobId, e.message.orEmpty())
-                        notifyBuildStatus(tracked.jobId, "${tracked.packageName} build unavailable", e.message.orEmpty())
-                    } else {
+                var retryNeeded = false
+                for (tracked in pending) {
+                    try {
+                        val remote = remoteBuildRepository.refreshJob(tracked.jobId)
+                        if (remote.isTerminal) {
+                            handleCompletedJob(tracked, remote)
+                            remoteBuildRepository.markDelivered(remote.id)
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: MorphaApiException) {
+                        if (e.statusCode == 404 || e.statusCode == 410) {
+                            remoteBuildRepository.markUnavailable(tracked.jobId, e.message.orEmpty())
+                            notifyBuildStatus(tracked.jobId, "${tracked.packageName} build unavailable", e.message.orEmpty())
+                        } else {
+                            retryNeeded = true
+                        }
+                    } catch (e: Exception) {
+                        Log.w(LOG_TAG, "RemoteBuildWatchWorker: completion will be retried", e)
                         retryNeeded = true
                     }
-                } catch (e: Exception) {
-                    Log.w(LOG_TAG, "RemoteBuildWatchWorker: completion will be retried", e)
-                    retryNeeded = true
                 }
+
+                if (retryNeeded) return Result.retry()
+                if (remoteBuildRepository.getPendingDelivery().isEmpty()) return Result.success()
+                delay(WATCH_POLL_INTERVAL)
             }
 
-            if (retryNeeded) return Result.retry()
-            if (remoteBuildRepository.getPendingDelivery().isEmpty()) return Result.success()
-            delay(WATCH_POLL_INTERVAL)
+            // Still running on the server after the watch window; reschedule to check again.
+            return Result.retry()
+        } finally {
+            isRunning = false
         }
-
-        // Still running on the server after the watch window; reschedule to check again.
-        return Result.retry()
     }
 
     private suspend fun handleCompletedJob(tracked: RemoteBuildJob, remote: RemoteJob) {
@@ -269,6 +274,9 @@ class RemoteBuildWatchWorker(
         private const val MAX_WATCH_WINDOW_MS = 8 * 60_000L
         private val WATCH_POLL_INTERVAL = 5.seconds
 
+        @Volatile
+        private var isRunning: Boolean = false
+
         fun schedule(context: Context, delaySeconds: Long = 0L) {
             val constraints = Constraints.Builder()
                 .setRequiredNetworkType(NetworkType.CONNECTED)
@@ -279,9 +287,18 @@ class RemoteBuildWatchWorker(
             if (delaySeconds > 0L) {
                 builder.setInitialDelay(delaySeconds, TimeUnit.SECONDS)
             }
+            // If a watcher is actively running in this process, append so we never interrupt an
+            // in-flight APK download and still close the race if it is about to exit. Otherwise
+            // replace any stale exponentially-backed-off or force-stopped work so new builds and
+            // app restarts recover immediately instead of queuing behind an old backoff timer.
+            val policy = if (isRunning) {
+                ExistingWorkPolicy.APPEND_OR_REPLACE
+            } else {
+                ExistingWorkPolicy.REPLACE
+            }
             WorkManager.getInstance(context).enqueueUniqueWork(
                 WORK_NAME,
-                ExistingWorkPolicy.APPEND_OR_REPLACE,
+                policy,
                 builder.build()
             )
         }
