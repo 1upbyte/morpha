@@ -1,7 +1,7 @@
 {
-  "created_at": "2026-12-27T14:06:20",
-  "description": "## Morpha v2.12.1\n\n- Updated `morphe-patcher`: `2.9.1` -> `2.9.2`\n\n### Changes\n- chore(server): update Morphe Desktop to v2.9.0 [skip ci] (1d16685)",
-  "download_url": "https://github.com/1upbyte/morpha/releases/download/v2.12.1/morpha-client-2.12.1-release.apk",
+  "created_at": "2027-01-01T14:54:10",
+  "description": "## Morpha v2.12.2\n\n\n### Changes\n- fix(client,server): clean server switching, Morpha update branding, and Compose GHCR defaults (589aa10)",
+  "download_url": "https://github.com/1upbyte/morpha/releases/download/v2.12.2/morpha-client-2.12.2-release.apk",
   "signature_download_url": "",
-  "version": "2.12.1"
+  "version": "2.12.2"
 }
