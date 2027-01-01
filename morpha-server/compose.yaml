@@ -1,5 +1,6 @@
 services:
   server:
+    image: ${MORPHA_IMAGE:-ghcr.io/1upbyte/morpha-server:latest}
     build: .
     restart: unless-stopped
     init: true
@@ -11,8 +12,11 @@ services:
       - ./config.json:/config/config.json:ro
       - ./secrets:/secrets:ro
     environment:
-      MORPHA_KEYSTORE_PASSWORD: ${MORPHA_KEYSTORE_PASSWORD?Set the keystore password (empty is allowed)}
-      MORPHA_KEY_PASSWORD: ${MORPHA_KEY_PASSWORD?Set the key entry password (empty is allowed)}
+      - MORPHA_KEYSTORE_PASSWORD=${MORPHA_KEYSTORE_PASSWORD?Set the keystore password (empty is allowed)}
+      - MORPHA_KEY_PASSWORD=${MORPHA_KEY_PASSWORD?Set the key entry password (empty is allowed)}
+      - MORPHA_GPLAY_EMAIL
+      - MORPHA_GPLAY_AAS_TOKEN
+      - MORPHA_GPLAY_AUTH_TOKEN
     read_only: true
     tmpfs:
       - /tmp:size=64m,mode=1777

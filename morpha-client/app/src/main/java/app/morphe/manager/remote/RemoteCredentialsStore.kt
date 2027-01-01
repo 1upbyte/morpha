@@ -146,6 +146,30 @@ fun normalizeServerUrl(raw: String): String {
     return trimmed
 }
 
+fun isSameServerUrl(first: String, second: String): Boolean {
+    val normA = normalizeServerUrl(first)
+    val normB = normalizeServerUrl(second)
+    if (normA == normB) return true
+    if (normA.isEmpty() || normB.isEmpty()) return false
+    val uriA = runCatching { URI(normA) }.getOrNull() ?: return false
+    val uriB = runCatching { URI(normB) }.getOrNull() ?: return false
+    val schemeA = uriA.scheme?.lowercase() ?: return false
+    val schemeB = uriB.scheme?.lowercase() ?: return false
+    val hostA = uriA.host?.lowercase() ?: return false
+    val hostB = uriB.host?.lowercase() ?: return false
+    val portA = uriA.port.takeIf { it != -1 } ?: defaultPortForScheme(schemeA)
+    val portB = uriB.port.takeIf { it != -1 } ?: defaultPortForScheme(schemeB)
+    val pathA = (uriA.rawPath ?: "").trimEnd('/')
+    val pathB = (uriB.rawPath ?: "").trimEnd('/')
+    return schemeA == schemeB && hostA == hostB && portA == portB && pathA == pathB
+}
+
+private fun defaultPortForScheme(scheme: String): Int = when (scheme) {
+    "http" -> 80
+    "https" -> 443
+    else -> -1
+}
+
 fun validateHttpUrl(raw: String): String? {
     val trimmed = raw.trim()
     if (trimmed.isEmpty()) return null

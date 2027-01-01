@@ -21,7 +21,9 @@ import app.morphe.manager.ui.model.patchDeclaresPackageName
 import app.morphe.manager.ui.model.producesClone
 import app.morphe.manager.util.Options
 import app.morphe.manager.util.PM
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -45,6 +47,8 @@ class RemoteBuildsViewModel(
 ) : ViewModel() {
 
     private val signingRefreshTrigger = MutableStateFlow(0L)
+    private var syncJob: Job? = null
+    private var syncGeneration: Long = 0L
 
     val jobs: StateFlow<List<RemoteBuildJob>> = remoteBuildRepository.observeJobs()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
@@ -97,23 +101,40 @@ class RemoteBuildsViewModel(
 
     init {
         viewModelScope.launch {
-            isServerConfiguredFlow.collect { configured ->
-                if (configured) syncHistory()
-            }
+            credentialsStore.endpointFlow
+                .distinctUntilChanged()
+                .collect { endpoint ->
+                    if (endpoint.isConfigured) {
+                        syncHistory(force = true)
+                    } else {
+                        syncGeneration++
+                        syncJob?.cancel()
+                        syncing = false
+                        syncError = null
+                    }
+                }
         }
     }
 
-    fun syncHistory() {
-        if (syncing) return
-        viewModelScope.launch {
+    fun syncHistory(force: Boolean = false) {
+        if (syncing && !force) return
+        syncJob?.cancel()
+        val generation = ++syncGeneration
+        syncJob = viewModelScope.launch {
             syncing = true
             syncError = null
             try {
                 remoteBuildRepository.syncHistory(limit = 50)
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                syncError = e.message ?: "Failed to sync remote builds."
+                if (syncGeneration == generation) {
+                    syncError = e.message ?: "Failed to sync remote builds."
+                }
             } finally {
-                syncing = false
+                if (syncGeneration == generation) {
+                    syncing = false
+                }
             }
         }
     }

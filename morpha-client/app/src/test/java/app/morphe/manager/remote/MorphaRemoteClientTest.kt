@@ -300,4 +300,17 @@ class MorphaRemoteClientTest {
         assertTrue(result.isFailure)
         assertTrue(result.exceptionOrNull()?.message.orEmpty().contains("morpha-server"))
     }
+
+    @Test
+    fun `isSameServerUrl normalizes scheme, host case, default ports, and trailing slashes`() {
+        assertTrue(isSameServerUrl("https://builds.example.com", "https://builds.example.com/"))
+        assertTrue(isSameServerUrl("HTTPS://Builds.Example.COM:443/", "https://builds.example.com"))
+        assertTrue(isSameServerUrl("http://127.0.0.1:80/morpha/", "http://127.0.0.1/morpha"))
+
+        assertFalse(isSameServerUrl("https://staging.example.com", "https://prod.example.com"))
+        assertFalse(isSameServerUrl("https://builds.example.com:8443", "https://builds.example.com"))
+        assertFalse(isSameServerUrl("http://builds.example.com", "https://builds.example.com"))
+        assertFalse(isSameServerUrl("https://builds.example.com/a", "https://builds.example.com/b"))
+        assertFalse(isSameServerUrl("", "https://builds.example.com"))
+    }
 }

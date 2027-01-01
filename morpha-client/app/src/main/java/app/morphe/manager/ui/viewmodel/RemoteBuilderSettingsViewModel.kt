@@ -9,8 +9,10 @@ import androidx.lifecycle.viewModelScope
 import app.morphe.manager.domain.manager.PreferencesManager
 import app.morphe.manager.notification.UpdateNotificationDelivery
 import app.morphe.manager.remote.MorphaServerClient
+import app.morphe.manager.remote.RemoteBuildRepository
 import app.morphe.manager.remote.RemoteCredentialsStore
 import app.morphe.manager.remote.isInsecureHttpUrl
+import app.morphe.manager.remote.isSameServerUrl
 import app.morphe.manager.remote.normalizeServerUrl
 import app.morphe.manager.remote.validateHttpUrl
 import kotlinx.coroutines.launch
@@ -26,6 +28,7 @@ class RemoteBuilderSettingsViewModel(
     val prefs: PreferencesManager,
     private val credentialsStore: RemoteCredentialsStore,
     private val serverClient: MorphaServerClient,
+    private val remoteBuildRepository: RemoteBuildRepository,
     private val updateDelivery: UpdateNotificationDelivery
 ) : ViewModel() {
 
@@ -73,9 +76,19 @@ class RemoteBuilderSettingsViewModel(
             val result = serverClient.healthCheck(validUrl, cleanToken)
             testState = result.fold(
                 onSuccess = {
-                    runCatching { credentialsStore.save(validUrl, cleanToken) }.fold(
+                    val previousUrl = normalizeServerUrl(prefs.remoteServerUrl.get())
+                    val serverChanged = previousUrl.isNotBlank() && !isSameServerUrl(previousUrl, validUrl)
+                    runCatching {
+                        if (serverChanged) {
+                            remoteBuildRepository.clearLocalServerState()
+                        }
+                        credentialsStore.save(validUrl, cleanToken)
+                    }.fold(
                         onSuccess = {
                             updateDelivery.sync()
+                            if (serverChanged) {
+                                launch { runCatching { remoteBuildRepository.syncHistory(limit = 50) } }
+                            }
                             ConnectionTestState.Success
                         },
                         onFailure = { ConnectionTestState.Failure(it.message ?: "Failed to save credentials") }
@@ -92,11 +105,21 @@ class RemoteBuilderSettingsViewModel(
             val validUrl = validateHttpUrl(normalized) ?: return@launch
             val cleanToken = tokenInput.trim()
             if (cleanToken.isEmpty()) return@launch
-            runCatching { credentialsStore.save(validUrl, cleanToken) }
+            val previousUrl = normalizeServerUrl(prefs.remoteServerUrl.get())
+            val serverChanged = previousUrl.isNotBlank() && !isSameServerUrl(previousUrl, validUrl)
+            runCatching {
+                if (serverChanged) {
+                    remoteBuildRepository.clearLocalServerState()
+                }
+                credentialsStore.save(validUrl, cleanToken)
+            }
                 .onSuccess {
                     serverUrlInput = validUrl
                     tokenInput = cleanToken
                     updateDelivery.sync()
+                    if (serverChanged) {
+                        launch { runCatching { remoteBuildRepository.syncHistory(limit = 50) } }
+                    }
                 }
         }
     }

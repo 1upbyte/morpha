@@ -16,14 +16,19 @@ works).
    access to config/secrets and write access to the data volume.
 3. Export `MORPHA_KEYSTORE_PASSWORD` and `MORPHA_KEY_PASSWORD` (in your shell or
    `.env`; either may be empty if the keystore uses an empty password).
-4. Build, create a bearer token (printed once; only its SHA-256 is stored), and
-   start:
+4. Pull the prebuilt image (or `docker compose build` to build locally), create
+   a bearer token (printed once; only its SHA-256 is stored), and start:
 
    ```sh
-   docker compose build
+   docker compose pull
    docker compose run --rm --no-deps server -config /config/config.json token add phone
    docker compose up -d
    ```
+
+   To update to the latest Morphe Desktop / server build later, run
+   `docker compose pull && docker compose up -d` (or point Watchtower at the
+   container). Optional `MORPHA_GPLAY_EMAIL`, `MORPHA_GPLAY_AAS_TOKEN`, and
+   `MORPHA_GPLAY_AUTH_TOKEN` environment variables are passed through when set.
 
 5. Terminate TLS with a reverse proxy in front of `127.0.0.1:8080`, forwarding
    `Authorization` (e.g. Caddy):
@@ -202,7 +207,7 @@ go build .
 bash test/run-integration.sh
 ```
 
-- `nix/` pins Go dev tools; `Dockerfile` pins Morphe Desktop 2.8.0
+- `nix/` pins Go dev tools; `Dockerfile` pins Morphe Desktop
   (`MORPHE_VERSION`/`MORPHE_SHA256`) and NSjail 3.6.
 - `test/run-integration.sh` generates a tiny fixture APK and patch bundle to
   test NSjail/Morphe patching, signing, isolation, and cancellation, cleaning up

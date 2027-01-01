@@ -45,6 +45,9 @@ interface RemoteBuildJobDao {
     @Query("SELECT * FROM remote_build_jobs ORDER BY updated_at DESC, created_at DESC")
     fun getAllFlow(): Flow<List<RemoteBuildJob>>
 
+    @Query("SELECT * FROM remote_build_jobs")
+    suspend fun getAll(): List<RemoteBuildJob>
+
     @Query("SELECT * FROM remote_build_jobs WHERE status IN ('queued', 'running') ORDER BY updated_at DESC")
     fun getActiveFlow(): Flow<List<RemoteBuildJob>>
 
@@ -104,4 +107,7 @@ interface RemoteBuildJobDao {
 
     @Query("DELETE FROM remote_build_jobs WHERE job_id = :jobId")
     suspend fun delete(jobId: String)
+
+    @Query("DELETE FROM remote_build_jobs")
+    suspend fun deleteAll()
 }

@@ -1,6 +1,7 @@
 package app.morphe.manager.remote
 
 import android.app.Application
+import androidx.work.WorkManager
 import app.morphe.manager.data.platform.Filesystem
 import app.morphe.manager.data.room.remote.RemoteBuildJob
 import app.morphe.manager.data.room.remote.RemoteBuildJobDao
@@ -188,6 +189,32 @@ class RemoteBuildRepository(
         runCatching { canonical.delete() }
         runCatching { File("${canonical.path}.part").delete() }
         jobDao.delete(jobId)
+    }
+
+    /**
+     * Clears server-specific build history, pending watchers, and cached remote APKs when the user
+     * switches to a different morpha-server URL. Tracked installed apps, patch sources, selections,
+     * and options are preserved intact.
+     */
+    suspend fun clearLocalServerState() = downloadMutex.withLock {
+        runCatching {
+            WorkManager.getInstance(app).cancelUniqueWork(RemoteBuildWatchWorker.WORK_NAME)
+        }
+        val existingJobs = jobDao.getAll()
+        withContext(Dispatchers.IO) {
+            existingJobs.forEach { job ->
+                job.localApkPath?.let { path ->
+                    runCatching { File(path).delete() }
+                    runCatching { File("$path.part").delete() }
+                }
+            }
+            fs.remoteBuildsDir.listFiles()?.forEach { file ->
+                if (file.isFile && (file.name.endsWith(".apk") || file.name.endsWith(".apk.part"))) {
+                    runCatching { file.delete() }
+                }
+            }
+        }
+        jobDao.deleteAll()
     }
 
     fun decodeResult(entity: RemoteBuildJob): RemoteBuildResult? =
