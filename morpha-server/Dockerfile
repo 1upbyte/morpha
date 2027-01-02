@@ -26,8 +26,8 @@ RUN git clone --depth 1 --branch 3.6 --recurse-submodules https://github.com/goo
     && cp /usr/share/doc/apksigner/copyright /out/licenses/apksigner-copyright \
     && cp /usr/share/doc/libapksig-java/copyright /out/licenses/apksig-copyright \
     && cp /usr/share/doc/libbcprov-java/copyright /out/licenses/bcprov-copyright
-ARG MORPHE_VERSION=2.9.0
-ARG MORPHE_SHA256=3da858a137836cf0c98499183320d8689a4df90c7fc62e560156ff6c9d4b54bd
+ARG MORPHE_VERSION=2.10.0
+ARG MORPHE_SHA256=7199287f5d45db7fdf05d8f0ff9111b5f8fb259e9e03e210c6a8a090f974bbb1
 RUN curl -fL "https://github.com/MorpheApp/morphe-desktop/releases/download/v${MORPHE_VERSION}/morphe-desktop-${MORPHE_VERSION}-all.jar" -o /out/patcher.jar \
     && echo "${MORPHE_SHA256}  /out/patcher.jar" | sha256sum -c -
 
